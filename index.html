@@ -460,6 +460,14 @@
     <!-- 6-Slot Color-Tiered Weapon Armory Strip & Stat Summary -->
     <div id="hudSubRow" class="flex flex-wrap items-center justify-between gap-2">
       <div id="hudWeapons" class="flex items-center gap-1.5 bg-[#0a1814]/88 backdrop-blur-md border border-emerald-500/25 rounded-xl px-2.5 py-1.5 pointer-events-auto"></div>
+      <div id="hudCoopPartnerCard" class="hidden flex items-center gap-2.5 bg-[#061820]/92 backdrop-blur-md border border-cyan-400/50 rounded-xl px-3 py-1.5 text-[11px] font-mono-code text-cyan-100 pointer-events-auto shadow-lg">
+        <span id="hudCoopRoomTag" class="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-300 font-extrabold text-[10px]">CO-OP</span>
+        <span id="hudPartnerName" class="font-display font-bold text-white max-w-[100px] truncate">Partner</span>
+        <div class="w-20 h-2 bg-slate-950 rounded-full overflow-hidden border border-cyan-800/80">
+          <div id="hudPartnerHpBar" class="h-full bg-gradient-to-r from-cyan-400 to-sky-300 transition-all duration-150" style="width: 100%"></div>
+        </div>
+        <span id="hudPartnerHpText" class="text-[10px] font-bold text-cyan-300">100%</span>
+      </div>
       <div id="hudStatChips" class="hidden lg:flex items-center gap-2 bg-[#0a1814]/88 backdrop-blur-md border border-emerald-500/25 rounded-xl px-3 py-1.5 text-[11px] font-mono-code text-emerald-200"></div>
     </div>
 
@@ -627,6 +635,112 @@
             <div id="titleTopicGrid" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[260px] overflow-y-auto pr-1"></div>
             <div id="topicDesc" class="text-[11px] text-emerald-200/80 mt-2 font-mono-code leading-snug"></div>
           </div>
+        </div>
+      </div>
+
+      <!-- GAME MODE SELECTOR: SOLO VS 2-PLAYER CO-OP ARENA (ROOM CODE) -->
+      <div class="bg-[#0a1814] border border-cyan-400/45 rounded-3xl p-4 shadow-xl">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5">
+            <span class="px-2.5 py-0.5 rounded-lg bg-cyan-500/20 border border-cyan-400/45 text-cyan-300 font-mono-code text-[11px] font-extrabold">GAME MODE</span>
+            <h2 class="font-display font-extrabold text-base sm:text-lg text-white tracking-wide">SOLO OR 2-PLAYER CO-OP ARENA</h2>
+          </div>
+          <div class="flex items-center gap-2">
+            <button id="btnModeSolo" type="button" class="px-3.5 py-2 rounded-xl border-2 font-display font-bold text-xs sm:text-sm transition cursor-pointer bg-emerald-500/20 border-emerald-400 text-emerald-200 shadow-md">
+              🎯 SOLO ARENA
+            </button>
+            <button id="btnModeCoop" type="button" class="px-3.5 py-2 rounded-xl border-2 font-display font-bold text-xs sm:text-sm transition cursor-pointer bg-[#06100d] border-emerald-500/25 text-cyan-200 hover:border-cyan-400">
+              🤝 2P CO-OP ROOM CODE
+            </button>
+          </div>
+        </div>
+
+        <!-- Co-op Room Lobby (Shown when 2P Co-op Mode is selected) -->
+        <div id="coopLobbyPanel" class="hidden mt-3 pt-3 border-t border-cyan-500/25 flex flex-col gap-3">
+          <!-- Signed-Out Gate -->
+          <div id="coopSignedOutGate" class="hidden bg-[#06100d] border border-amber-400/45 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div class="text-xs font-mono-code text-amber-200">
+              Sign in with your Google account so your First Name appears in the Co-op Squad and your room is verified.
+            </div>
+            <button id="btnCoopGoogleSignIn" type="button" class="px-4 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-900 font-display font-extrabold text-xs shadow-md cursor-pointer">
+              Sign in with Google ▶
+            </button>
+          </div>
+
+          <!-- Create or Join Room Row -->
+          <div id="coopEntryRow" class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="bg-[#06100d] border border-emerald-500/30 rounded-2xl p-3.5 flex flex-col justify-between gap-2.5">
+              <div>
+                <div class="text-xs font-display font-extrabold text-emerald-300 uppercase tracking-wider">1. Host a Co-op Room</div>
+                <p class="text-[11px] text-emerald-100/80 font-mono-code mt-1">
+                  Create a private 6-character room code and share it with your teammate to fight side-by-side.
+                </p>
+              </div>
+              <button id="btnCreateCoopRoom" type="button" class="w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-400 hover:brightness-110 text-slate-950 font-display font-extrabold text-sm shadow-lg transition cursor-pointer">
+                + CREATE ROOM CODE
+              </button>
+            </div>
+
+            <div class="bg-[#06100d] border border-cyan-500/30 rounded-2xl p-3.5 flex flex-col justify-between gap-2.5">
+              <div>
+                <div class="text-xs font-display font-extrabold text-cyan-300 uppercase tracking-wider">2. Join With Room Code</div>
+                <p class="text-[11px] text-cyan-100/80 font-mono-code mt-1">
+                  Type your teammate's 6-character code to drop directly into their arena squad.
+                </p>
+              </div>
+              <div class="flex items-center gap-2">
+                <input id="coopJoinCodeInput" type="text" maxlength="6" autocomplete="off" spellcheck="false" placeholder="CODE (e.g. K7M4Q2)" class="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#0a1814] border-2 border-cyan-500/40 focus:border-amber-400 focus:outline-none text-white font-mono-code font-extrabold text-sm uppercase tracking-widest placeholder:text-cyan-400/40 placeholder:tracking-normal" />
+                <button id="btnJoinCoopRoom" type="button" class="px-4 py-2.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-display font-extrabold text-sm shadow-lg transition cursor-pointer shrink-0">
+                  JOIN ▶
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active Co-op Room Squad Status -->
+          <div id="coopActiveLobby" class="hidden bg-[#06100d] border-2 border-cyan-400/50 rounded-2xl p-3.5 flex flex-col gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-cyan-500/20">
+              <div class="flex flex-wrap items-center gap-2.5">
+                <span class="text-[11px] font-mono-code uppercase tracking-wider text-cyan-300 font-bold">ROOM CODE:</span>
+                <span id="coopCodeDisplay" class="px-3 py-1 rounded-xl bg-amber-500/20 border border-amber-400 text-amber-300 font-mono-code font-extrabold text-lg tracking-widest select-all">------</span>
+                <button id="btnCopyCoopCode" type="button" class="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 font-mono-code text-[11px] font-bold transition cursor-pointer">
+                  📋 COPY
+                </button>
+                <span id="coopTransportBadge" class="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-400/35 text-cyan-300 font-mono-code text-[10px] font-bold">LINK READY</span>
+              </div>
+              <button id="btnLeaveCoopRoom" type="button" class="px-3 py-1.5 rounded-xl bg-rose-950/70 hover:bg-rose-900 border border-rose-400/50 text-rose-200 font-display font-bold text-xs transition cursor-pointer">
+                Leave Room ✕
+              </button>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 font-mono-code text-xs">
+              <div class="bg-[#0a1814] border border-emerald-400/40 rounded-xl p-2.5 flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-[10px] text-emerald-400 font-bold">PLAYER 1 (HOST)</div>
+                  <div id="coopHostSlotName" class="font-display font-bold text-sm text-white truncate">—</div>
+                </div>
+                <span id="coopHostSlotHero" class="px-2 py-0.5 rounded-lg bg-emerald-500/20 text-emerald-300 text-[10px] font-bold shrink-0">Ranger Nova</span>
+              </div>
+              <div class="bg-[#0a1814] border border-cyan-400/40 rounded-xl p-2.5 flex items-center justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-[10px] text-cyan-400 font-bold">PLAYER 2 (TEAMMATE)</div>
+                  <div id="coopGuestSlotName" class="font-display font-bold text-sm text-cyan-200/75 truncate">Waiting for teammate...</div>
+                </div>
+                <span id="coopGuestSlotHero" class="px-2 py-0.5 rounded-lg bg-cyan-500/15 text-cyan-300 text-[10px] font-bold shrink-0">Empty</span>
+              </div>
+            </div>
+
+            <div id="coopLobbyActionRow" class="flex flex-wrap items-center justify-between gap-2">
+              <div id="coopGuestWaitBanner" class="hidden w-full text-center py-2 px-3 rounded-xl bg-cyan-950/70 border border-cyan-400/40 text-cyan-200 font-mono-code text-xs">
+                Connected! Pick your Operative below — Host will deploy both players into the arena!
+              </div>
+              <button id="btnHostLaunchCoop" type="button" class="hidden w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 via-teal-400 to-amber-400 hover:brightness-110 text-slate-950 font-display font-extrabold text-sm shadow-lg transition cursor-pointer">
+                DEPLOY 2-PLAYER CO-OP ARENA ▶
+              </button>
+            </div>
+          </div>
+
+          <div id="coopErrorBox" class="hidden text-xs font-mono-code text-rose-200 bg-rose-950/70 border border-rose-400/50 rounded-xl px-3 py-2"></div>
         </div>
       </div>
 

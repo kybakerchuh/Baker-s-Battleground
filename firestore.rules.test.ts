@@ -1,5 +1,5 @@
 // Security specification verification cases for Firestore Security Rules
-// Covers /users/{userId}, /users/{userId}/games/{gameId}, and /leaderboard/{userId}
+// Covers /users/{userId}, /users/{userId}/games/{gameId}, /leaderboard/{userId}, and /coopRooms/{roomCode}
 
 export interface DirtyDozenCase {
   id: number;
@@ -37,19 +37,19 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenCase[] = [
   },
   {
     id: 4,
-    name: 'Private User Collection List Scraping',
-    targetPath: '/users',
+    name: 'Private User & Room Collection List Scraping',
+    targetPath: '/coopRooms',
     operation: 'list',
     expectedResult: 'PERMISSION_DENIED',
-    description: 'Disallow listing /users collection.'
+    description: 'Disallow listing /users or /coopRooms collections.'
   },
   {
     id: 5,
-    name: 'Cross-Owner Leaderboard Write / UID Spoofing',
-    targetPath: '/leaderboard/userA',
+    name: 'Cross-Owner Room / Leaderboard Write / UID Spoofing',
+    targetPath: '/coopRooms/ABC234',
     operation: 'create',
     expectedResult: 'PERMISSION_DENIED',
-    description: 'Reject userB writing /leaderboard/userA or incoming().uid != request.auth.uid.'
+    description: 'Reject userB spoofing hostUid or pre-populating guestUid on room creation.'
   },
   {
     id: 6,
@@ -57,7 +57,7 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenCase[] = [
     targetPath: '/leaderboard/userA',
     operation: 'update',
     expectedResult: 'PERMISSION_DENIED',
-    description: 'Reject unexpected or PII fields (email, isAdmin, photoURL) in /leaderboard.'
+    description: 'Reject unexpected or PII fields (email, isAdmin, photoURL) in /leaderboard or /coopRooms.'
   },
   {
     id: 7,

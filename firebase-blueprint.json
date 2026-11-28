@@ -231,6 +231,114 @@
         "victories",
         "updatedAt"
       ]
+    },
+    "CoopRoom": {
+      "title": "CoopRoom",
+      "description": "Two-player co-op arena room keyed by a 6-character shareable room code, carrying WebRTC signaling and native-map co-op state sync.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "description": "6-character uppercase room code shared between host and teammate.",
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "hostUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the room host (Player 1).",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "hostFirstName": {
+          "type": "string",
+          "description": "Host first name shown in the arena and co-op lobby.",
+          "maxLength": 40
+        },
+        "hostHeroId": {
+          "type": "string",
+          "description": "Operative ID chosen by host.",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "guestUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the joined teammate (Player 2).",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "guestFirstName": {
+          "type": "string",
+          "description": "Guest teammate first name shown in the arena and co-op lobby.",
+          "maxLength": 40
+        },
+        "guestHeroId": {
+          "type": "string",
+          "description": "Operative ID chosen by guest.",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "playing", "ended"],
+          "description": "Current lifecycle state of the co-op room."
+        },
+        "topicId": {
+          "type": "string",
+          "description": "OST Playbook topic ID selected by host.",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "intensity": {
+          "type": "string",
+          "enum": ["easy", "medium", "hard", "extreme"],
+          "description": "Wave alien intensity setting selected by host."
+        },
+        "offer": {
+          "type": "object",
+          "description": "WebRTC SDP offer object from host."
+        },
+        "answer": {
+          "type": "object",
+          "description": "WebRTC SDP answer object from guest."
+        },
+        "hostIce": {
+          "type": "array",
+          "description": "Bounded list of serialized ICE candidate strings from host (max 25)."
+        },
+        "guestIce": {
+          "type": "array",
+          "description": "Bounded list of serialized ICE candidate strings from guest (max 25)."
+        },
+        "hostSync": {
+          "type": "object",
+          "description": "Native-map authoritative arena and Player 1 state snapshot for reliable co-op fallback/sync."
+        },
+        "guestSync": {
+          "type": "object",
+          "description": "Native-map Player 2 position, action, and shot delta snapshot for co-op sync."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when room was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when room was last updated."
+        }
+      },
+      "required": [
+        "roomCode",
+        "hostUid",
+        "hostFirstName",
+        "hostHeroId",
+        "status",
+        "topicId",
+        "intensity",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -245,6 +353,10 @@
     "/leaderboard/{userId}": {
       "schema": { "$ref": "#/entities/LeaderboardEntry" },
       "description": "Public non-PII all-time leaderboard standings ranked by totalKills and totalCorrect."
+    },
+    "/coopRooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/CoopRoom" },
+      "description": "2-Player Co-op Arena rooms keyed by 6-char room code."
     }
   }
 }

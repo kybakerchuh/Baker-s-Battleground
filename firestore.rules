@@ -10,6 +10,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -202,6 +206,123 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSdpMap(m, expectedType) {
+      return m is map
+        && m.keys().hasAll(['type', 'sdp'])
+        && m.keys().hasOnly(['type', 'sdp'])
+        && m.type == expectedType
+        && m.sdp is string
+        && m.sdp.size() >= 1
+        && m.sdp.size() <= 12000;
+    }
+
+    function isValidIceList(arr) {
+      return arr is list
+        && arr.size() <= 25
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 600));
+    }
+
+    function isValidHostSyncMap(m) {
+      return m is map
+        && m.keys().hasAll(['seq', 'wave', 'timer', 'x', 'y', 'hp', 'maxHp'])
+        && m.keys().hasOnly([
+          'seq', 'wave', 'timer', 'victory', 'ended', 'reason',
+          'x', 'y', 'vx', 'vy', 'ang', 'hp', 'maxHp', 'deaths', 'heroId', 'wId', 'wTier',
+          'ult', 'kills', 'bossT', 'bossB', 'solving', 'dash', 'downed', 'teamPulse',
+          'enemies', 'crates', 'gems', 'eProj', 'shots'
+        ])
+        && m.seq is int && m.seq >= 0
+        && m.wave is int && m.wave >= 1 && m.wave <= 10
+        && m.timer is number && m.timer >= 0
+        && m.x is number && m.y is number
+        && m.hp is number && m.maxHp is number && m.maxHp >= 1
+        && (!('heroId' in m) || (m.heroId is string && m.heroId.size() <= 40))
+        && (!('wId' in m) || (m.wId is string && m.wId.size() <= 40))
+        && (!('reason' in m) || (m.reason is string && m.reason.size() <= 80))
+        && (!('enemies' in m) || (m.enemies is list && m.enemies.size() <= 75 && (m.enemies.size() == 0 || m.enemies[0] is map)))
+        && (!('crates' in m) || (m.crates is list && m.crates.size() <= 10 && (m.crates.size() == 0 || m.crates[0] is map)))
+        && (!('gems' in m) || (m.gems is list && m.gems.size() <= 55 && (m.gems.size() == 0 || m.gems[0] is map)))
+        && (!('eProj' in m) || (m.eProj is list && m.eProj.size() <= 45 && (m.eProj.size() == 0 || m.eProj[0] is map)))
+        && (!('shots' in m) || (m.shots is list && m.shots.size() <= 45 && (m.shots.size() == 0 || m.shots[0] is map)));
+    }
+
+    function isValidGuestSyncMap(m) {
+      return m is map
+        && m.keys().hasAll(['seq', 'x', 'y', 'hp', 'maxHp'])
+        && m.keys().hasOnly([
+          'seq', 'x', 'y', 'vx', 'vy', 'ang', 'hp', 'maxHp', 'deaths',
+          'heroId', 'wId', 'wTier', 'ult', 'kills', 'solving', 'dash', 'downed',
+          'teamPulse', 'reviveReq', 'shots', 'ultPulse'
+        ])
+        && m.seq is int && m.seq >= 0
+        && m.x is number && m.y is number
+        && m.hp is number && m.maxHp is number && m.maxHp >= 1
+        && (!('heroId' in m) || (m.heroId is string && m.heroId.size() <= 40))
+        && (!('wId' in m) || (m.wId is string && m.wId.size() <= 40))
+        && (!('shots' in m) || (m.shots is list && m.shots.size() <= 45 && (m.shots.size() == 0 || m.shots[0] is map)));
+    }
+
+    function isValidCoopRoom(data, roomCode) {
+      return data.keys().hasAll([
+          'roomCode',
+          'hostUid',
+          'hostFirstName',
+          'hostHeroId',
+          'status',
+          'topicId',
+          'intensity',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'hostUid',
+          'hostFirstName',
+          'hostHeroId',
+          'guestUid',
+          'guestFirstName',
+          'guestHeroId',
+          'status',
+          'topicId',
+          'intensity',
+          'offer',
+          'answer',
+          'hostIce',
+          'guestIce',
+          'hostSync',
+          'guestSync',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidRoomCode(roomCode)
+        && data.roomCode == roomCode
+        && isValidId(data.hostUid)
+        && data.hostFirstName is string
+        && data.hostFirstName.size() >= 1
+        && data.hostFirstName.size() <= 40
+        && data.hostHeroId is string
+        && data.hostHeroId.size() >= 1
+        && data.hostHeroId.size() <= 40
+        && data.hostHeroId.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('guestUid' in data) || isValidId(data.guestUid))
+        && (!('guestFirstName' in data) || (data.guestFirstName is string && data.guestFirstName.size() >= 1 && data.guestFirstName.size() <= 40))
+        && (!('guestHeroId' in data) || (data.guestHeroId is string && data.guestHeroId.size() >= 1 && data.guestHeroId.size() <= 40 && data.guestHeroId.matches('^[a-zA-Z0-9_\\-]+$')))
+        && data.status in ['waiting', 'playing', 'ended']
+        && data.topicId is string
+        && data.topicId.size() >= 1
+        && data.topicId.size() <= 40
+        && data.topicId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.intensity in ['easy', 'medium', 'hard', 'extreme']
+        && (!('offer' in data) || isValidSdpMap(data.offer, 'offer'))
+        && (!('answer' in data) || isValidSdpMap(data.answer, 'answer'))
+        && (!('hostIce' in data) || isValidIceList(data.hostIce))
+        && (!('guestIce' in data) || isValidIceList(data.guestIce))
+        && (!('hostSync' in data) || isValidHostSyncMap(data.hostSync))
+        && (!('guestSync' in data) || isValidGuestSyncMap(data.guestSync))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -294,6 +415,75 @@ service cloud.firestore {
         && incoming().gamesPlayed >= existing().gamesPlayed
         && incoming().victories >= existing().victories;
       allow delete: if false;
+    }
+
+    match /coopRooms/{roomCode} {
+      // Private by room code: direct get allowed for signed-in users with exact 6-char roomCode; list completely blocked
+      allow get: if isSignedIn() && isValidRoomCode(roomCode);
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidRoomCode(roomCode)
+        && isValidCoopRoom(incoming(), roomCode)
+        && incoming().hostUid == request.auth.uid
+        && incoming().status == 'waiting'
+        && !('guestUid' in incoming())
+        && !('guestFirstName' in incoming())
+        && !('guestHeroId' in incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidRoomCode(roomCode)
+        && isValidCoopRoom(incoming(), roomCode)
+        && incoming().roomCode == existing().roomCode
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Guest joins an unclaimed waiting room with a room code
+          (
+            existing().status == 'waiting'
+            && !('guestUid' in existing())
+            && incoming().guestUid == request.auth.uid
+            && 'guestFirstName' in incoming()
+            && 'guestHeroId' in incoming()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'guestUid', 'guestFirstName', 'guestHeroId', 'updatedAt'
+            ])
+          )
+          ||
+          // Action 2: Host updates lobby settings, WebRTC offer/ICE, game status, or authoritative host state
+          (
+            existing().hostUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'hostHeroId', 'topicId', 'intensity', 'status', 'offer', 'hostIce', 'hostSync', 'updatedAt'
+            ])
+          )
+          ||
+          // Action 3: Joined guest updates hero, WebRTC answer/ICE, status end, or guest combat sync
+          (
+            'guestUid' in existing()
+            && existing().guestUid == request.auth.uid
+            && incoming().guestUid == existing().guestUid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'guestHeroId', 'answer', 'guestIce', 'guestSync', 'status', 'updatedAt'
+            ])
+          )
+          ||
+          // Action 4: Joined guest leaves room cleanly
+          (
+            'guestUid' in existing()
+            && existing().guestUid == request.auth.uid
+            && !('guestUid' in incoming())
+            && !('guestFirstName' in incoming())
+            && !('guestHeroId' in incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'guestUid', 'guestFirstName', 'guestHeroId', 'answer', 'guestIce', 'guestSync', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerified()
+        && isValidRoomCode(roomCode)
+        && existing().hostUid == request.auth.uid;
     }
   }
 }

@@ -7,6 +7,13 @@ import {
   getTopicProblems
 } from './ostProblems';
 import { CloudSaveSnapshot, LeaderboardEntry, extractFirstName, firebaseSave } from './firebaseSave';
+import {
+  CoopStateSnapshot,
+  GuestSyncFrame,
+  HostSyncFrame,
+  SyncShot,
+  coopManager
+} from './coopManager';
 
 export function initGame(): void {
   // =========================================================================
@@ -854,7 +861,9 @@ export function initGame(): void {
   let selectedHeroId = OPERATIVES[0].id;
   let selectedTopicId = 'all';
   let selectedIntensity = 'medium';
+  let selectedGameMode: 'solo' | 'coop' = 'solo';
   let latestCloudSnap: CloudSaveSnapshot = firebaseSave.getSnapshot();
+  let latestCoopSnap: CoopStateSnapshot = coopManager.getSnapshot();
   let restoredCloudPrefs = false;
   let pendingGuestRun: {
     heroId: string;
@@ -871,6 +880,113 @@ export function initGame(): void {
     unsyncedAttemptedDelta: number;
     unsyncedKillsDelta: number;
   } | null = null;
+
+  const COOP_WORLD_W = 1280;
+  const COOP_WORLD_H = 740;
+
+  interface CoopRuntime {
+    active: boolean;
+    role: 'none' | 'host' | 'guest';
+    roomCode: string | null;
+    seq: number;
+    downed: boolean;
+    queuedShots: SyncShot[];
+    teamPulseOut: number;
+    ultPulseOut: number;
+    lastTeamPulseSeen: number;
+    lastUltPulseSeen: number;
+    lastSyncedWave: number;
+    recentPickupUntil: Map<string, number>;
+    recentCrateUntil: Map<string, number>;
+    partner: {
+      uid: string;
+      name: string;
+      heroId: string;
+      x: number;
+      y: number;
+      vx: number;
+      vy: number;
+      targetX: number;
+      targetY: number;
+      ang: number;
+      hp: number;
+      maxHp: number;
+      deaths: number;
+      wId: string;
+      wTier: number;
+      walkCycle: number;
+      orbitAngle: number;
+      isMoving: boolean;
+      solving: boolean;
+      dash: boolean;
+      downed: boolean;
+      connected: boolean;
+    };
+  }
+
+  const COOP: CoopRuntime = {
+    active: false,
+    role: 'none',
+    roomCode: null,
+    seq: 0,
+    downed: false,
+    queuedShots: [],
+    teamPulseOut: 0,
+    ultPulseOut: 0,
+    lastTeamPulseSeen: 0,
+    lastUltPulseSeen: 0,
+    lastSyncedWave: 1,
+    recentPickupUntil: new Map(),
+    recentCrateUntil: new Map(),
+    partner: {
+      uid: '',
+      name: 'Teammate',
+      heroId: 'nova',
+      x: COOP_WORLD_W * 0.64,
+      y: COOP_WORLD_H * 0.5,
+      vx: 0,
+      vy: 0,
+      targetX: COOP_WORLD_W * 0.64,
+      targetY: COOP_WORLD_H * 0.5,
+      ang: 0,
+      hp: 115,
+      maxHp: 115,
+      deaths: 0,
+      wId: 'pulseCarbines',
+      wTier: 1,
+      walkCycle: 0,
+      orbitAngle: 0,
+      isMoving: false,
+      solving: false,
+      dash: false,
+      downed: false,
+      connected: false
+    }
+  };
+
+  function arenaW(): number {
+    return COOP.active ? COOP_WORLD_W : STATE.width;
+  }
+
+  function arenaH(): number {
+    return COOP.active ? COOP_WORLD_H : STATE.height;
+  }
+
+  function getCoopViewport(): { scale: number; offsetX: number; offsetY: number } {
+    if (!COOP.active) return { scale: 1, offsetX: 0, offsetY: 0 };
+    const scale = Math.min(STATE.width / COOP_WORLD_W, STATE.height / COOP_WORLD_H);
+    const offsetX = (STATE.width - COOP_WORLD_W * scale) / 2;
+    const offsetY = (STATE.height - COOP_WORLD_H * scale) / 2;
+    return { scale, offsetX, offsetY };
+  }
+
+  function screenToArena(clientX: number, clientY: number): { x: number; y: number } {
+    const vp = getCoopViewport();
+    return {
+      x: (clientX - vp.offsetX) / vp.scale,
+      y: (clientY - vp.offsetY) / vp.scale
+    };
+  }
 
   function isMobileLandscape(): boolean {
     return STATE.height <= 540 && STATE.width > STATE.height;
@@ -948,6 +1064,14 @@ export function initGame(): void {
       b.classList.toggle('border-emerald-500/25', !active);
     });
 
+    if (playAudio && latestCoopSnap.role === 'host' && latestCoopSnap.room?.status === 'waiting') {
+      void coopManager.updateLobbyHostSettings({
+        hostHeroId: selectedHeroId,
+        topicId: selectedTopicId,
+        intensity: selectedIntensity as 'easy' | 'medium' | 'hard' | 'extreme'
+      });
+    }
+
     if (playAudio) sfx.play('xp');
   }
 
@@ -1016,6 +1140,14 @@ export function initGame(): void {
     renderTopicGrid('pauseTopicGrid', id => {
       setOstTopic(id, true);
     }, true);
+
+    if (playAudio && latestCoopSnap.role === 'host' && latestCoopSnap.room?.status === 'waiting') {
+      void coopManager.updateLobbyHostSettings({
+        hostHeroId: selectedHeroId,
+        topicId: selectedTopicId,
+        intensity: selectedIntensity as 'easy' | 'medium' | 'hard' | 'extreme'
+      });
+    }
 
     if (playAudio) sfx.play('xp');
   }
@@ -1127,7 +1259,7 @@ export function initGame(): void {
     canvas.width = STATE.width;
     canvas.height = STATE.height;
     if (STATE.player) {
-      STATE.player.radius = isMobileLandscape() ? 14 : 20;
+      STATE.player.radius = !COOP.active && isMobileLandscape() ? 14 : 20;
     }
     if (STATE.mode === 'MATH') fitMathChoiceLabels();
   }
@@ -1183,6 +1315,17 @@ export function initGame(): void {
       renderTitleRoster();
       if (unlocked && latestCloudSnap.user) {
         void firebaseSave.savePreferences(hero.id, selectedTopicId);
+      }
+      if (unlocked && latestCoopSnap.room?.status === 'waiting') {
+        if (latestCoopSnap.role === 'host') {
+          void coopManager.updateLobbyHostSettings({
+            hostHeroId: hero.id,
+            topicId: selectedTopicId,
+            intensity: selectedIntensity as 'easy' | 'medium' | 'hard' | 'extreme'
+          });
+        } else if (latestCoopSnap.role === 'guest') {
+          void coopManager.updateLobbyGuestHero(hero.id);
+        }
       }
     });
     return card;
@@ -1243,10 +1386,34 @@ export function initGame(): void {
     }
 
     if (unlocked) {
-      startBtn.disabled = false;
-      startBtn.className =
-        'w-full py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 via-teal-400 to-amber-400 hover:brightness-110 active:scale-[0.99] text-slate-950 font-display font-extrabold text-lg sm:text-xl tracking-wide shadow-xl glow-emerald transition cursor-pointer';
-      startBtn.textContent = 'DEPLOY TO ARENA ▶';
+      if (selectedGameMode === 'coop') {
+        if (latestCoopSnap.role === 'host' && latestCoopSnap.room?.guestUid) {
+          startBtn.disabled = false;
+          startBtn.className =
+            'w-full py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 via-cyan-400 to-amber-400 hover:brightness-110 active:scale-[0.99] text-slate-950 font-display font-extrabold text-lg sm:text-xl tracking-wide shadow-xl glow-emerald transition cursor-pointer';
+          startBtn.textContent = 'DEPLOY 2P CO-OP ARENA ▶';
+        } else if (latestCoopSnap.role === 'host') {
+          startBtn.disabled = true;
+          startBtn.className =
+            'w-full py-3.5 rounded-2xl bg-slate-800 border border-cyan-500/40 text-cyan-200 font-display font-extrabold text-sm sm:text-base tracking-wide cursor-not-allowed opacity-90';
+          startBtn.textContent = `SHARE CODE ${latestCoopSnap.roomCode || ''} — WAITING FOR P2`;
+        } else if (latestCoopSnap.role === 'guest') {
+          startBtn.disabled = true;
+          startBtn.className =
+            'w-full py-3.5 rounded-2xl bg-slate-800 border border-cyan-500/40 text-cyan-200 font-display font-extrabold text-sm sm:text-base tracking-wide cursor-not-allowed opacity-90';
+          startBtn.textContent = 'WAITING FOR HOST TO DEPLOY...';
+        } else {
+          startBtn.disabled = true;
+          startBtn.className =
+            'w-full py-3.5 rounded-2xl bg-slate-800 border border-cyan-500/40 text-cyan-200 font-display font-extrabold text-sm sm:text-base tracking-wide cursor-not-allowed opacity-90';
+          startBtn.textContent = 'CREATE OR JOIN A ROOM CODE ABOVE';
+        }
+      } else {
+        startBtn.disabled = false;
+        startBtn.className =
+          'w-full py-3.5 rounded-2xl bg-gradient-to-r from-emerald-500 via-teal-400 to-amber-400 hover:brightness-110 active:scale-[0.99] text-slate-950 font-display font-extrabold text-lg sm:text-xl tracking-wide shadow-xl glow-emerald transition cursor-pointer';
+        startBtn.textContent = 'DEPLOY TO ARENA ▶';
+      }
     } else {
       startBtn.disabled = true;
       startBtn.className =
@@ -1460,9 +1627,189 @@ export function initGame(): void {
     renderLbColumn('lbTopKillsList', snap.topKillsLeaderboard, 'kills');
     renderLbColumn('lbTopCorrectList', snap.topCorrectLeaderboard, 'correct');
 
+    renderCoopLobbyUI(latestCoopSnap);
     renderTitleRoster();
     updateSelectedHeroPanel();
   }
+
+  function setGameMode(mode: 'solo' | 'coop'): void {
+    selectedGameMode = mode;
+    const soloBtn = byId('btnModeSolo');
+    const coopBtn = byId('btnModeCoop');
+    const lobbyPanel = byId('coopLobbyPanel');
+
+    if (mode === 'solo') {
+      soloBtn.className =
+        'px-3.5 py-2 rounded-xl border-2 font-display font-bold text-xs sm:text-sm transition cursor-pointer bg-emerald-500/20 border-emerald-400 text-emerald-200 shadow-md';
+      coopBtn.className =
+        'px-3.5 py-2 rounded-xl border-2 font-display font-bold text-xs sm:text-sm transition cursor-pointer bg-[#06100d] border-emerald-500/25 text-cyan-200 hover:border-cyan-400';
+      lobbyPanel.classList.add('hidden');
+      if (latestCoopSnap.role !== 'none' && STATE.mode === 'TITLE') {
+        void coopManager.leaveRoom();
+      }
+    } else {
+      coopBtn.className =
+        'px-3.5 py-2 rounded-xl border-2 font-display font-bold text-xs sm:text-sm transition cursor-pointer bg-cyan-500/20 border-cyan-400 text-cyan-100 shadow-md';
+      soloBtn.className =
+        'px-3.5 py-2 rounded-xl border-2 font-display font-bold text-xs sm:text-sm transition cursor-pointer bg-[#06100d] border-emerald-500/25 text-emerald-200 hover:border-emerald-400';
+      lobbyPanel.classList.remove('hidden');
+    }
+    renderCoopLobbyUI(latestCoopSnap);
+    updateSelectedHeroPanel();
+  }
+
+  function renderCoopLobbyUI(snap: CoopStateSnapshot): void {
+    latestCoopSnap = snap;
+    const signedOutGate = byId('coopSignedOutGate');
+    const entryRow = byId('coopEntryRow');
+    const activeLobby = byId('coopActiveLobby');
+    const errBox = byId('coopErrorBox');
+
+    if (snap.error) {
+      errBox.textContent = snap.error;
+      errBox.classList.remove('hidden');
+    } else {
+      errBox.classList.add('hidden');
+    }
+
+    if (!latestCloudSnap.user) {
+      signedOutGate.classList.remove('hidden');
+      entryRow.classList.add('hidden');
+      activeLobby.classList.add('hidden');
+      updateSelectedHeroPanel();
+      return;
+    }
+
+    signedOutGate.classList.add('hidden');
+    if (snap.role === 'none' || !snap.room) {
+      entryRow.classList.remove('hidden');
+      activeLobby.classList.add('hidden');
+      updateSelectedHeroPanel();
+      return;
+    }
+
+    if (selectedGameMode !== 'coop') {
+      setGameMode('coop');
+    }
+
+    entryRow.classList.add('hidden');
+    activeLobby.classList.remove('hidden');
+
+    const r = snap.room;
+    byId('coopCodeDisplay').textContent = r.roomCode;
+    const hostHero = OPERATIVES.find(h => h.id === r.hostHeroId)?.name || 'Operative';
+    const guestHero = r.guestHeroId
+      ? OPERATIVES.find(h => h.id === r.guestHeroId)?.name || 'Operative'
+      : 'Empty';
+
+    byId('coopHostSlotName').textContent = r.hostFirstName;
+    byId('coopHostSlotHero').textContent = hostHero;
+    byId('coopGuestSlotName').textContent = r.guestFirstName || 'Waiting for teammate to enter code...';
+    byId('coopGuestSlotHero').textContent = r.guestUid ? guestHero : 'Empty';
+
+    const transportBadge = byId('coopTransportBadge');
+    if (snap.transport === 'webrtc') {
+      transportBadge.className =
+        'px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 font-mono-code text-[10px] font-bold';
+      transportBadge.textContent = 'P2P FAST SYNC ✓';
+    } else {
+      transportBadge.className =
+        'px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-400/35 text-cyan-300 font-mono-code text-[10px] font-bold';
+      transportBadge.textContent = 'CLOUD ARENA SYNC';
+    }
+
+    const hostLaunchBtn = byId<HTMLButtonElement>('btnHostLaunchCoop');
+    const guestWaitBanner = byId('coopGuestWaitBanner');
+    if (snap.role === 'host') {
+      guestWaitBanner.classList.add('hidden');
+      hostLaunchBtn.classList.remove('hidden');
+      if (r.guestUid) {
+        hostLaunchBtn.disabled = false;
+        hostLaunchBtn.className =
+          'w-full py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 via-teal-400 to-amber-400 hover:brightness-110 text-slate-950 font-display font-extrabold text-sm shadow-lg transition cursor-pointer';
+        hostLaunchBtn.textContent = `DEPLOY WITH ${r.guestFirstName?.toUpperCase() || 'TEAMMATE'} ▶`;
+      } else {
+        hostLaunchBtn.disabled = true;
+        hostLaunchBtn.className =
+          'w-full py-2.5 rounded-xl bg-slate-800 border border-cyan-500/35 text-cyan-200/75 font-display font-bold text-sm cursor-not-allowed';
+        hostLaunchBtn.textContent = `WAITING FOR TEAMMATE TO JOIN ROOM ${r.roomCode}...`;
+      }
+    } else {
+      hostLaunchBtn.classList.add('hidden');
+      guestWaitBanner.classList.remove('hidden');
+      guestWaitBanner.textContent = `Connected to ${r.hostFirstName} (${hostHero}) • Pick your Operative below — Host launches the match!`;
+      if (r.status === 'waiting') {
+        if (r.topicId && r.topicId !== selectedTopicId) setOstTopic(r.topicId, false);
+        if (r.intensity && r.intensity !== selectedIntensity) setWaveIntensity(r.intensity, false);
+      }
+    }
+
+    // Automatically launch both Host and Guest into the arena when room enters 'playing'
+    if (r.status === 'playing' && r.guestUid && STATE.mode === 'TITLE' && !COOP.active) {
+      launchCoopGame(snap);
+    }
+
+    // If partner ended/left active co-op match cleanly
+    if (r.status === 'ended' && COOP.active && STATE.mode !== 'END' && STATE.mode !== 'TITLE') {
+      COOP.partner.connected = false;
+      COOP.partner.downed = true;
+      if (STATE.player) {
+        spawnFloatingText(STATE.player.x, STATE.player.y - 45, 'TEAMMATE EXITED ARENA', '#fb7185', 16);
+      }
+    }
+
+    updateSelectedHeroPanel();
+  }
+
+  byId('btnModeSolo').addEventListener('click', () => {
+    sfx.play('xp');
+    setGameMode('solo');
+  });
+  byId('btnModeCoop').addEventListener('click', () => {
+    sfx.play('xp');
+    setGameMode('coop');
+  });
+  byId('btnCoopGoogleSignIn').addEventListener('click', () => {
+    void firebaseSave.signInWithGoogle();
+  });
+  byId('btnCreateCoopRoom').addEventListener('click', () => {
+    sfx.init();
+    void coopManager.createRoom(
+      selectedHeroId,
+      selectedTopicId,
+      selectedIntensity as 'easy' | 'medium' | 'hard' | 'extreme'
+    );
+  });
+  byId('btnJoinCoopRoom').addEventListener('click', () => {
+    sfx.init();
+    const code = byId<HTMLInputElement>('coopJoinCodeInput').value;
+    void coopManager.joinRoom(code, selectedHeroId);
+  });
+  byId<HTMLInputElement>('coopJoinCodeInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      const code = byId<HTMLInputElement>('coopJoinCodeInput').value;
+      void coopManager.joinRoom(code, selectedHeroId);
+    }
+  });
+  byId('btnCopyCoopCode').addEventListener('click', () => {
+    const code = latestCoopSnap.roomCode || '';
+    if (!code) return;
+    navigator.clipboard?.writeText(code).catch(() => {});
+    const btn = byId('btnCopyCoopCode');
+    btn.textContent = '✓ COPIED!';
+    window.setTimeout(() => {
+      btn.textContent = '📋 COPY';
+    }, 1500);
+  });
+  byId('btnLeaveCoopRoom').addEventListener('click', () => {
+    void coopManager.leaveRoom();
+  });
+  byId('btnHostLaunchCoop').addEventListener('click', () => {
+    sfx.init();
+    void coopManager.startCoopMatch();
+  });
+
+  coopManager.subscribe(renderCoopLobbyUI);
 
   byId('btnGoogleSignIn').addEventListener('click', () => {
     void firebaseSave.signInWithGoogle();
@@ -1471,6 +1818,7 @@ export function initGame(): void {
     void firebaseSave.signInWithGoogle();
   });
   byId('btnGoogleSignOut').addEventListener('click', () => {
+    void coopManager.leaveRoom();
     void firebaseSave.signOutUser();
   });
   byId('btnOpenStatsModal').addEventListener('click', () => {
@@ -1501,14 +1849,445 @@ export function initGame(): void {
   updateSelectedHeroPanel();
 
   // =========================================================================
+  // 10B. 2-PLAYER CO-OP ARENA RUNTIME & HYBRID SYNC HANDLERS
+  // =========================================================================
+  function resetCoopRuntime(): void {
+    COOP.active = false;
+    COOP.role = 'none';
+    COOP.roomCode = null;
+    COOP.seq = 0;
+    COOP.downed = false;
+    COOP.queuedShots = [];
+    COOP.teamPulseOut = 0;
+    COOP.ultPulseOut = 0;
+    COOP.lastTeamPulseSeen = 0;
+    COOP.lastUltPulseSeen = 0;
+    COOP.lastSyncedWave = 1;
+    COOP.recentPickupUntil.clear();
+    COOP.recentCrateUntil.clear();
+    COOP.partner.connected = false;
+    COOP.partner.downed = false;
+    COOP.partner.solving = false;
+    COOP.partner.dash = false;
+  }
+
+  function enqueueCoopShot(proj: {
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    radius: number;
+    dmg: number;
+    pierce: number;
+    color: string;
+    isGold: boolean;
+    crit: boolean;
+    chill?: boolean;
+    homing?: boolean;
+    bounce?: boolean;
+    explode: number;
+  }): void {
+    if (!COOP.active || COOP.queuedShots.length >= 40) return;
+    COOP.queuedShots.push({
+      x: Math.round(proj.x),
+      y: Math.round(proj.y),
+      vx: Math.round(proj.vx),
+      vy: Math.round(proj.vy),
+      r: Number(proj.radius.toFixed(1)),
+      d: Math.round(proj.dmg),
+      p: Math.max(1, Math.round(proj.pierce)),
+      c: proj.color || '#34d399',
+      g: proj.isGold ? 1 : 0,
+      k: proj.crit ? 1 : 0,
+      ch: proj.chill ? 1 : 0,
+      hm: proj.homing ? 1 : 0,
+      bn: proj.bounce ? 1 : 0,
+      ex: Math.round(proj.explode || 0)
+    });
+  }
+
+  function spawnRemoteShot(s: SyncShot, visualOnly: boolean): void {
+    STATE.projectiles.push({
+      x: s.x,
+      y: s.y,
+      vx: s.vx,
+      vy: s.vy,
+      radius: s.r || 5,
+      dmg: visualOnly ? 0 : s.d,
+      pierce: s.p || 1,
+      life: 1.55,
+      color: s.c || '#38bdf8',
+      isGold: s.g === 1,
+      crit: s.k === 1,
+      chill: s.ch === 1,
+      homing: s.hm === 1,
+      bounce: s.bn === 1,
+      explode: visualOnly ? 0 : s.ex || 0,
+      hitSet: new Set()
+    });
+  }
+
+  function applyCoopTeamPulse(): void {
+    const p = STATE.player;
+    if (!p) return;
+    sfx.play('xp');
+    STATE.shockwaves.push({
+      x: COOP.partner.x,
+      y: COOP.partner.y,
+      radius: 18,
+      maxRadius: 270,
+      color: '#34d399',
+      alpha: 0.95
+    });
+    if (!COOP.downed) {
+      p.hp = Math.min(p.maxHp, p.hp + 18);
+      p.ultCharge = Math.min(100, p.ultCharge + 15);
+      spawnFloatingText(p.x, p.y - 42, `${COOP.partner.name}: +18 HP & +15% ULT!`, '#34d399', 15);
+    }
+    if (COOP.role === 'host') {
+      for (const e of STATE.enemies) {
+        if (!e.dead && Math.hypot(e.x - COOP.partner.x, e.y - COOP.partner.y) <= 280) {
+          e.stunTimer = Math.max(e.stunTimer, 2.2);
+        }
+      }
+    }
+  }
+
+  function getNearestTargetPosition(fromX: number, fromY: number): { x: number; y: number } | null {
+    const p = STATE.player;
+    const localAlive = !!(p && !COOP.downed);
+    const partnerAlive = COOP.active && COOP.partner.connected && !COOP.partner.downed;
+    if (localAlive && partnerAlive && p) {
+      const dLocal = Math.hypot(p.x - fromX, p.y - fromY);
+      const dPartner = Math.hypot(COOP.partner.x - fromX, COOP.partner.y - fromY);
+      return dPartner < dLocal ? { x: COOP.partner.x, y: COOP.partner.y } : { x: p.x, y: p.y };
+    }
+    if (localAlive && p) return { x: p.x, y: p.y };
+    if (partnerAlive) return { x: COOP.partner.x, y: COOP.partner.y };
+    return p ? { x: p.x, y: p.y } : null;
+  }
+
+  function buildHostSyncFrame(): HostSyncFrame {
+    const p = STATE.player!;
+    const primaryW = STATE.weapons[0] || { id: p.hero.weapon, tier: 1 };
+    const tokar = STATE.enemies.find(e => e.bossLabel === 'TOKAR');
+    const baker = STATE.enemies.find(e => e.bossLabel === 'BAKER');
+    const shots = COOP.queuedShots.splice(0, 40);
+
+    const frame: HostSyncFrame = {
+      seq: ++COOP.seq,
+      wave: Math.max(1, Math.min(10, Math.round(STATE.wave))),
+      timer: Math.max(0, Number(STATE.waveTimer.toFixed(1))),
+      x: Math.round(p.x),
+      y: Math.round(p.y),
+      ang: Number(p.facingAngle.toFixed(2)),
+      hp: Math.max(0, Math.round(p.hp)),
+      maxHp: Math.max(1, Math.round(p.maxHp)),
+      deaths: p.deaths,
+      heroId: p.hero.id,
+      wId: primaryW.id,
+      wTier: primaryW.tier,
+      ult: Math.round(p.ultCharge),
+      kills: STATE.stats.kills,
+      solving: STATE.mode === 'MATH' || STATE.mode === 'UPGRADE' || STATE.mode === 'SHOP',
+      dash: p.dashActiveTimer > 0,
+      downed: COOP.downed,
+      teamPulse: COOP.teamPulseOut,
+      enemies: STATE.enemies.slice(0, 75).map(e => {
+        const mapped: {
+          lv: number;
+          ar: string;
+          b?: number;
+          bl?: string;
+          x: number;
+          y: number;
+          r: number;
+          hp: number;
+          mhp: number;
+          st: number;
+          ch: number;
+          hf: number;
+          lp: number;
+        } = {
+          lv: e.alienLevel,
+          ar: e.archetype,
+          b: e.isBoss ? 1 : 0,
+          x: Math.round(e.x),
+          y: Math.round(e.y),
+          r: Math.round(e.radius),
+          hp: Math.max(0, Math.round(e.hp)),
+          mhp: Math.max(1, Math.round(e.maxHp)),
+          st: Number(Math.max(0, e.stunTimer).toFixed(1)),
+          ch: Number(Math.max(0, e.chillTimer).toFixed(1)),
+          hf: e.hitFlash > 0 ? 1 : 0,
+          lp: Number((e.legPhase % (Math.PI * 2)).toFixed(2))
+        };
+        if (e.bossLabel) mapped.bl = e.bossLabel;
+        return mapped;
+      }),
+      crates: STATE.crates.slice(0, 10).map(c => ({
+        x: Math.round(c.x),
+        y: Math.round(c.y),
+        pu: Number((c.pulse % (Math.PI * 2)).toFixed(2))
+      })),
+      gems: STATE.gems.slice(0, 55).map(g => ({
+        x: Math.round(g.x),
+        y: Math.round(g.y),
+        xp: Math.round(g.xp),
+        g: Math.round(g.gold),
+        b: g.isBoss ? 1 : 0
+      })),
+      eProj: STATE.enemyProjectiles.slice(0, 45).map(ep => ({
+        x: Math.round(ep.x),
+        y: Math.round(ep.y),
+        vx: Math.round(ep.vx),
+        vy: Math.round(ep.vy),
+        r: Math.round(ep.radius),
+        d: Math.round(ep.dmg),
+        c: ep.color || '#fb7185'
+      })),
+      shots
+    };
+
+    if (tokar) frame.bossT = Math.max(0, Math.round((tokar.hp / tokar.maxHp) * 100));
+    if (baker) frame.bossB = Math.max(0, Math.round((baker.hp / baker.maxHp) * 100));
+    if (STATE.mode === 'END') {
+      frame.ended = true;
+      frame.victory = byId('endIcon').textContent === '🏆';
+      frame.reason = frame.victory ? 'TOKAR & BAKER DEFEATED!' : 'TEAM INTEGRITY DEPLETED';
+    }
+    return frame;
+  }
+
+  function buildGuestSyncFrame(): GuestSyncFrame {
+    const p = STATE.player!;
+    const primaryW = STATE.weapons[0] || { id: p.hero.weapon, tier: 1 };
+    const shots = COOP.queuedShots.splice(0, 40);
+    return {
+      seq: ++COOP.seq,
+      x: Math.round(p.x),
+      y: Math.round(p.y),
+      ang: Number(p.facingAngle.toFixed(2)),
+      hp: Math.max(0, Math.round(p.hp)),
+      maxHp: Math.max(1, Math.round(p.maxHp)),
+      deaths: p.deaths,
+      heroId: p.hero.id,
+      wId: primaryW.id,
+      wTier: primaryW.tier,
+      ult: Math.round(p.ultCharge),
+      kills: STATE.stats.kills,
+      solving: STATE.mode === 'MATH' || STATE.mode === 'UPGRADE' || STATE.mode === 'SHOP',
+      dash: p.dashActiveTimer > 0,
+      downed: COOP.downed,
+      teamPulse: COOP.teamPulseOut,
+      ultPulse: COOP.ultPulseOut,
+      shots
+    };
+  }
+
+  function handleIncomingHostFrame(frame: HostSyncFrame): void {
+    if (!COOP.active || COOP.role !== 'guest') return;
+
+    COOP.partner.connected = true;
+    COOP.partner.targetX = frame.x;
+    COOP.partner.targetY = frame.y;
+    COOP.partner.ang = frame.ang ?? COOP.partner.ang;
+    COOP.partner.hp = frame.hp;
+    COOP.partner.maxHp = frame.maxHp;
+    COOP.partner.deaths = frame.deaths ?? 0;
+    if (frame.heroId) COOP.partner.heroId = frame.heroId;
+    if (frame.wId) COOP.partner.wId = frame.wId;
+    if (frame.wTier) COOP.partner.wTier = frame.wTier;
+    COOP.partner.solving = !!frame.solving;
+    COOP.partner.dash = !!frame.dash;
+    COOP.partner.downed = !!frame.downed;
+
+    if (typeof frame.teamPulse === 'number' && frame.teamPulse > COOP.lastTeamPulseSeen) {
+      COOP.lastTeamPulseSeen = frame.teamPulse;
+      applyCoopTeamPulse();
+    }
+
+    if (typeof frame.kills === 'number' && frame.kills > STATE.stats.kills) {
+      STATE.stats.kills = frame.kills;
+    }
+
+    // Wave transition synchronization
+    if (frame.wave > COOP.lastSyncedWave) {
+      COOP.lastSyncedWave = frame.wave;
+      STATE.wave = frame.wave;
+      STATE.triggeredBreaches.clear();
+      if (COOP.downed && STATE.player) {
+        COOP.downed = false;
+        STATE.player.deaths = STATE.player.maxDeaths - 1;
+        recalculateMaxHp(STATE.player);
+        STATE.player.hp = STATE.player.maxHp;
+        STATE.player.invulnTimer = 2.5;
+        sfx.play('revive');
+        spawnFloatingText(STATE.player.x, STATE.player.y - 44, 'REVIVED FOR NEW WAVE!', '#34d399', 18);
+      } else if (STATE.player) {
+        spawnFloatingText(STATE.player.x, STATE.player.y - 44, `WAVE ${frame.wave} ENGAGED!`, '#fbbf24', 18);
+      }
+    } else {
+      STATE.wave = frame.wave;
+    }
+    STATE.waveTimer = frame.timer;
+
+    const bossHud = byId('hudBossContainer');
+    if (STATE.wave === 10) {
+      bossHud.classList.remove('hidden');
+    } else {
+      bossHud.classList.add('hidden');
+    }
+
+    if (Array.isArray(frame.enemies)) {
+      STATE.enemies = frame.enemies.map(se => {
+        const spec = ALIEN_SPECIES[se.lv] || ALIEN_SPECIES[1];
+        return {
+          alienLevel: se.lv,
+          archetype: se.ar || spec.archetype,
+          name: se.bl || spec.name,
+          isBoss: se.b === 1,
+          bossLabel: se.bl || null,
+          x: se.x,
+          y: se.y,
+          radius: se.r || spec.radius,
+          hp: se.hp,
+          maxHp: se.mhp,
+          speed: spec.baseSpeed,
+          dmg: spec.baseDmg,
+          xp: spec.xp,
+          gold: spec.gold,
+          color1: se.bl === 'TOKAR' ? '#e11d48' : se.bl === 'BAKER' ? '#10b981' : spec.c1,
+          color2: se.bl === 'TOKAR' ? '#4c0519' : se.bl === 'BAKER' ? '#022c22' : spec.c2,
+          glow: se.b === 1 ? '#fbbf24' : spec.glow,
+          legPhase: se.lp || 0,
+          hitFlash: se.hf > 0 ? 0.08 : 0,
+          stunTimer: se.st || 0,
+          chillTimer: se.ch || 0,
+          shootTimer: 99,
+          shootCd: 999,
+          spawnsMites: false
+        };
+      });
+    }
+
+    if (Array.isArray(frame.crates)) {
+      const nowSec = performance.now() / 1000;
+      STATE.crates = frame.crates
+        .filter(c => {
+          const key = `${Math.round(c.x / 24)}_${Math.round(c.y / 24)}`;
+          const blockUntil = COOP.recentCrateUntil.get(key) || 0;
+          return nowSec >= blockUntil;
+        })
+        .map(c => ({ x: c.x, y: c.y, pulse: c.pu || 0 }));
+    }
+
+    if (Array.isArray(frame.gems)) {
+      const nowSec = performance.now() / 1000;
+      STATE.gems = frame.gems
+        .filter(g => {
+          const key = `${Math.round(g.x / 18)}_${Math.round(g.y / 18)}`;
+          const blockUntil = COOP.recentPickupUntil.get(key) || 0;
+          return nowSec >= blockUntil;
+        })
+        .map(g => ({
+          x: g.x,
+          y: g.y,
+          xp: g.xp,
+          gold: g.g,
+          isBoss: g.b === 1,
+          magnetized: false
+        }));
+    }
+
+    if (Array.isArray(frame.eProj)) {
+      STATE.enemyProjectiles = frame.eProj.map(ep => ({
+        x: ep.x,
+        y: ep.y,
+        vx: ep.vx,
+        vy: ep.vy,
+        radius: ep.r || 6,
+        dmg: ep.d || 10,
+        color: ep.c || '#fb7185',
+        life: 3.0
+      }));
+    }
+
+    if (Array.isArray(frame.shots)) {
+      frame.shots.forEach(s => spawnRemoteShot(s, true));
+    }
+
+    if (frame.ended && STATE.mode !== 'END') {
+      if (STATE.mode === 'MATH') byId('mathModal').classList.add('hidden');
+      if (STATE.mode === 'UPGRADE' || STATE.mode === 'SHOP') byId('upgradeModal').classList.add('hidden');
+      endGame(!!frame.victory);
+    }
+  }
+
+  function handleIncomingGuestFrame(frame: GuestSyncFrame): void {
+    if (!COOP.active || COOP.role !== 'host') return;
+
+    COOP.partner.connected = true;
+    COOP.partner.targetX = frame.x;
+    COOP.partner.targetY = frame.y;
+    COOP.partner.ang = frame.ang ?? COOP.partner.ang;
+    COOP.partner.hp = frame.hp;
+    COOP.partner.maxHp = frame.maxHp;
+    COOP.partner.deaths = frame.deaths ?? 0;
+    if (frame.heroId) COOP.partner.heroId = frame.heroId;
+    if (frame.wId) COOP.partner.wId = frame.wId;
+    if (frame.wTier) COOP.partner.wTier = frame.wTier;
+    COOP.partner.solving = !!frame.solving;
+    COOP.partner.dash = !!frame.dash;
+    COOP.partner.downed = !!frame.downed;
+
+    if (typeof frame.teamPulse === 'number' && frame.teamPulse > COOP.lastTeamPulseSeen) {
+      COOP.lastTeamPulseSeen = frame.teamPulse;
+      applyCoopTeamPulse();
+    }
+
+    if (typeof frame.ultPulse === 'number' && frame.ultPulse > COOP.lastUltPulseSeen) {
+      COOP.lastUltPulseSeen = frame.ultPulse;
+      STATE.shockwaves.push({
+        x: COOP.partner.x,
+        y: COOP.partner.y,
+        radius: 22,
+        maxRadius: 320,
+        color: '#fbbf24',
+        alpha: 1.0
+      });
+      for (const e of STATE.enemies) {
+        if (!e.dead && Math.hypot(e.x - COOP.partner.x, e.y - COOP.partner.y) <= 340) {
+          e.stunTimer = Math.max(e.stunTimer, 2.5);
+          e.chillTimer = Math.max(e.chillTimer, 3.0);
+        }
+      }
+    }
+
+    if (Array.isArray(frame.shots)) {
+      frame.shots.forEach(s => spawnRemoteShot(s, false));
+    }
+
+    // If Host is already downed and Guest just became downed too -> team defeat!
+    if (COOP.downed && COOP.partner.downed && STATE.mode !== 'END') {
+      if (STATE.mode === 'MATH') byId('mathModal').classList.add('hidden');
+      if (STATE.mode === 'UPGRADE' || STATE.mode === 'SHOP') byId('upgradeModal').classList.add('hidden');
+      endGame(false);
+    }
+  }
+
+  coopManager.onHostFrame(handleIncomingHostFrame);
+  coopManager.onGuestFrame(handleIncomingGuestFrame);
+
+  // =========================================================================
   // 11. PLAYER & 4-TIER WEAPON MERGING
   // =========================================================================
   function createPlayer(hero: OperativeHero): PlayerState {
     return {
       hero,
-      x: STATE.width / 2,
-      y: STATE.height / 2,
-      radius: isMobileLandscape() ? 14 : 20,
+      x: arenaW() / 2,
+      y: arenaH() / 2,
+      radius: !COOP.active && isMobileLandscape() ? 14 : 20,
       facingAngle: 0,
       walkCycle: 0,
       isMoving: false,
@@ -1567,7 +2346,7 @@ export function initGame(): void {
 
   function handlePlayerDamage(rawDmg: number): void {
     const p = STATE.player;
-    if (!p || p.invulnTimer > 0) return;
+    if (!p || p.invulnTimer > 0 || COOP.downed) return;
 
     const taken = Math.max(2, rawDmg * (1 - p.armor));
     p.hp -= taken;
@@ -1580,6 +2359,15 @@ export function initGame(): void {
       if (p.deaths >= p.maxDeaths) {
         p.hp = 0;
         updateHUD();
+        if (COOP.active && COOP.partner.connected && !COOP.partner.downed) {
+          COOP.downed = true;
+          p.invulnTimer = 999;
+          sfx.play('wrong');
+          spawnFloatingText(p.x, p.y - 44, 'DOWNED! TEAMMATE CAN CARRY WAVE TO REVIVE!', '#fbbf24', 17);
+          if (COOP.role === 'host') coopManager.sendHostFrame(buildHostSyncFrame(), true);
+          else if (COOP.role === 'guest') coopManager.sendGuestFrame(buildGuestSyncFrame(), true);
+          return;
+        }
         endGame(false);
         return;
       }
@@ -1653,18 +2441,21 @@ export function initGame(): void {
   // =========================================================================
   function getPerimeterSpawnPos(): { x: number; y: number } {
     const pad = 28;
+    const w = arenaW();
+    const h = arenaH();
     const side = Math.floor(Math.random() * 4);
-    if (side === 0) return { x: Math.random() * STATE.width, y: -pad };
-    if (side === 1) return { x: STATE.width + pad, y: Math.random() * STATE.height };
-    if (side === 2) return { x: Math.random() * STATE.width, y: STATE.height + pad };
-    return { x: -pad, y: Math.random() * STATE.height };
+    if (side === 0) return { x: Math.random() * w, y: -pad };
+    if (side === 1) return { x: w + pad, y: Math.random() * h };
+    if (side === 2) return { x: Math.random() * w, y: h + pad };
+    return { x: -pad, y: Math.random() * h };
   }
 
   function spawnAlienByLevel(alienLevel: number, posOverride: { x: number; y: number } | null = null): void {
     const spec = ALIEN_SPECIES[alienLevel] || ALIEN_SPECIES[1];
     const pos = posOverride || getPerimeterSpawnPos();
     const icfg = getIntensityCfg();
-    const waveScale = (1 + (STATE.wave - 1) * 0.12) * icfg.hpMult;
+    const coopHpBoost = COOP.active ? 1.35 : 1.0;
+    const waveScale = (1 + (STATE.wave - 1) * 0.12) * icfg.hpMult * coopHpBoost;
     const speedScale = (1 + Math.min(0.35, (STATE.wave - 1) * 0.03)) * icfg.speedMult;
 
     STATE.enemies.push({
@@ -1698,7 +2489,7 @@ export function initGame(): void {
   function spawnWave10MegaBoss(bossKey: 'TOKAR' | 'BAKER', pos: { x: number; y: number }): void {
     const icfg = getIntensityCfg();
     const lv10Wave10Hp = Math.round(ALIEN_SPECIES[10].baseHp * (1 + 9 * 0.12) * icfg.hpMult);
-    const megaHp = lv10Wave10Hp * 2 * 6;
+    const megaHp = Math.round(lv10Wave10Hp * 2 * 6 * (COOP.active ? 1.5 : 1.0));
     const isTokar = bossKey === 'TOKAR';
 
     STATE.enemies.push({
@@ -1734,18 +2525,40 @@ export function initGame(): void {
     STATE.waveTimer = STATE.waveDuration;
     STATE.triggeredBreaches.clear();
     STATE.enemyProjectiles = [];
+    const w = arenaW();
+    const h = arenaH();
+
+    if (COOP.active && COOP.downed && STATE.player) {
+      COOP.downed = false;
+      STATE.player.deaths = STATE.player.maxDeaths - 1;
+      recalculateMaxHp(STATE.player);
+      STATE.player.hp = STATE.player.maxHp;
+      STATE.player.invulnTimer = 2.5;
+      sfx.play('revive');
+      spawnFloatingText(STATE.player.x, STATE.player.y - 44, 'REVIVED FOR NEW WAVE!', '#34d399', 18);
+    }
+
+    if (COOP.active && COOP.role === 'guest') {
+      const bossHud = byId('hudBossContainer');
+      if (waveNum === 10) bossHud.classList.remove('hidden');
+      else bossHud.classList.add('hidden');
+      updateHUD();
+      return;
+    }
 
     const icfg = getIntensityCfg();
-    const openingPack = Math.max(8, Math.round(Math.min(30, 18 + (waveNum - 1) * 1.5) * icfg.countMult));
+    const coopDensity = COOP.active ? 1.3 : 1.0;
+    const openingPack = Math.max(8, Math.round(Math.min(30, 18 + (waveNum - 1) * 1.5) * icfg.countMult * coopDensity));
     for (let i = 0; i < openingPack; i++) {
       spawnAlienByLevel(pickAlienLevelForWave(waveNum));
     }
 
     STATE.crates = [];
-    for (let i = 0; i < 2; i++) {
+    const crateCount = COOP.active ? 3 : 2;
+    for (let i = 0; i < crateCount; i++) {
       STATE.crates.push({
-        x: 110 + Math.random() * (STATE.width - 220),
-        y: 125 + Math.random() * (STATE.height - 250),
+        x: 110 + Math.random() * Math.max(120, w - 220),
+        y: 125 + Math.random() * Math.max(120, h - 250),
         pulse: Math.random() * Math.PI * 2
       });
     }
@@ -1753,13 +2566,16 @@ export function initGame(): void {
     const bossHud = byId('hudBossContainer');
     if (waveNum === 10) {
       bossHud.classList.remove('hidden');
-      spawnWave10MegaBoss('TOKAR', { x: STATE.width * 0.25, y: 110 });
-      spawnWave10MegaBoss('BAKER', { x: STATE.width * 0.75, y: 110 });
-      spawnFloatingText(STATE.width / 2, STATE.height * 0.28, 'MEGA-ALIEN TITANS: TOKAR & BAKER!', '#fbbf24', 24);
+      spawnWave10MegaBoss('TOKAR', { x: w * 0.25, y: 110 });
+      spawnWave10MegaBoss('BAKER', { x: w * 0.75, y: 110 });
+      spawnFloatingText(w / 2, h * 0.28, 'MEGA-ALIEN TITANS: TOKAR & BAKER!', '#fbbf24', 24);
     } else {
       bossHud.classList.add('hidden');
     }
 
+    if (COOP.active && COOP.role === 'host') {
+      coopManager.sendHostFrame(buildHostSyncFrame(), true);
+    }
     updateHUD();
   }
 
@@ -1767,7 +2583,7 @@ export function initGame(): void {
   // 13. COMBAT ACTIONS
   // =========================================================================
   function triggerDash(): void {
-    if (STATE.mode !== 'PLAYING' || !STATE.player) return;
+    if (STATE.mode !== 'PLAYING' || !STATE.player || COOP.downed) return;
     const p = STATE.player;
     if (p.dashCharges <= 0 || p.dashActiveTimer > 0) return;
 
@@ -1801,18 +2617,20 @@ export function initGame(): void {
       const novaRadius = 135 + p.dashNovaLevel * 28;
       const novaDmg = (52 + p.dashNovaLevel * 32) * p.damageMult;
       STATE.shockwaves.push({ x: p.x, y: p.y, radius: 15, maxRadius: novaRadius, color: '#fbbf24', alpha: 1.0 });
-      STATE.enemies.forEach(e => {
-        if (Math.hypot(e.x - p.x, e.y - p.y) <= novaRadius + e.radius) {
-          damageEnemy(e, novaDmg, true);
-          e.stunTimer = Math.max(e.stunTimer, 1.2);
-        }
-      });
+      if (!COOP.active || COOP.role === 'host') {
+        STATE.enemies.forEach(e => {
+          if (Math.hypot(e.x - p.x, e.y - p.y) <= novaRadius + e.radius) {
+            damageEnemy(e, novaDmg, true);
+            e.stunTimer = Math.max(e.stunTimer, 1.2);
+          }
+        });
+      }
     }
 
     if (p.dashClones > 0) {
       for (let i = 0; i < p.dashClones; i++) {
         const ang = (Math.PI * 2 * i) / p.dashClones;
-        STATE.projectiles.push({
+        const shot = {
           x: p.x,
           y: p.y,
           vx: Math.cos(ang) * 920,
@@ -1825,14 +2643,17 @@ export function initGame(): void {
           isGold: !!p.hero.isAscended,
           crit: true,
           homing: true,
-          explode: 55 * p.areaMult
-        });
+          explode: 55 * p.areaMult,
+          hitSet: new Set<EnemyEntity>()
+        };
+        STATE.projectiles.push(shot);
+        enqueueCoopShot(shot);
       }
     }
   }
 
   function triggerUltimate(): void {
-    if (STATE.mode !== 'PLAYING' || !STATE.player) return;
+    if (STATE.mode !== 'PLAYING' || !STATE.player || COOP.downed) return;
     const p = STATE.player;
     if (p.ultCharge < 100) return;
     p.ultCharge = 0;
@@ -1842,6 +2663,26 @@ export function initGame(): void {
     const id = p.hero.id;
     STATE.shockwaves.push({ x: p.x, y: p.y, radius: 20, maxRadius: 300, color: p.hero.accent, alpha: 1.0 });
     spawnFloatingText(p.x, p.y - 42, `${p.hero.name.toUpperCase()} ULTIMATE!`, '#fbbf24', 20);
+    if (COOP.active) {
+      COOP.ultPulseOut += 1;
+    }
+
+    const pushUltShot = (s: {
+      x: number; y: number; vx: number; vy: number; radius: number; dmg: number;
+      pierce: number; life: number; color: string; isGold: boolean; crit: boolean;
+      chill?: boolean; homing?: boolean; bounce?: boolean; explode: number;
+    }) => {
+      STATE.projectiles.push({ ...s, hitSet: new Set() });
+      enqueueCoopShot(s);
+    };
+
+    const damageIfHost = (e: EnemyEntity, dmg: number, crit: boolean) => {
+      if (!COOP.active || COOP.role === 'host') {
+        damageEnemy(e, dmg, crit);
+      } else {
+        e.hitFlash = 0.08;
+      }
+    };
 
     if (id === 'lyra' || id === 'terra') {
       const heal = 65;
@@ -1855,7 +2696,7 @@ export function initGame(): void {
       STATE.enemies.forEach(e => {
         e.stunTimer = 4.0;
         e.chillTimer = 5.0;
-        damageEnemy(e, 75 * p.damageMult, false);
+        damageIfHost(e, 75 * p.damageMult, false);
       });
       if (id === 'euclid') {
         STATE.gems.forEach(g => {
@@ -1870,7 +2711,7 @@ export function initGame(): void {
       p.overclockTimer = 3.5;
       for (let i = 0; i < 30; i++) {
         const ang = (Math.PI * 2 * i) / 30;
-        STATE.projectiles.push({
+        pushUltShot({
           x: p.x, y: p.y, vx: Math.cos(ang) * 920, vy: Math.sin(ang) * 920,
           radius: 8, dmg: 105 * p.damageMult, pierce: 6, life: 1.6,
           color: '#5eead4', isGold: true, crit: true, bounce: true, explode: 60
@@ -1882,12 +2723,12 @@ export function initGame(): void {
       const sorted = [...STATE.enemies].sort((a, b) => Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b.x - p.x, b.y - p.y)).slice(0, 12);
       sorted.forEach(e => {
         STATE.shockwaves.push({ x: e.x, y: e.y, radius: 8, maxRadius: 72, color: '#38bdf8', alpha: 0.95 });
-        damageEnemy(e, 140 * p.damageMult, true);
+        damageIfHost(e, 140 * p.damageMult, true);
         e.chillTimer = 3.5;
       });
       for (let i = 0; i < 28; i++) {
         const ang = (Math.PI * 2 * i) / 28;
-        STATE.projectiles.push({
+        pushUltShot({
           x: p.x, y: p.y, vx: Math.cos(ang) * 980, vy: Math.sin(ang) * 980,
           radius: 8, dmg: 110 * p.damageMult, pierce: 5, life: 1.4,
           color: '#fde047', isGold: true, crit: true, homing: true, chill: true, explode: 65
@@ -1901,7 +2742,7 @@ export function initGame(): void {
       spawnFloatingText(p.x, p.y - 24, `+${heal} HP SIPHON`, '#fb7185', 18);
       for (let i = 0; i < 32; i++) {
         const ang = (Math.PI * 2 * i) / 32;
-        STATE.projectiles.push({
+        pushUltShot({
           x: p.x, y: p.y, vx: Math.cos(ang) * 880, vy: Math.sin(ang) * 880,
           radius: 9.5, dmg: 135 * p.damageMult, pierce: 8, life: 1.45,
           color: '#e11d48', isGold: true, crit: true, explode: 75
@@ -1914,12 +2755,12 @@ export function initGame(): void {
       STATE.enemies.forEach(e => {
         if (Math.hypot(e.x - p.x, e.y - p.y) <= 430) {
           e.stunTimer = Math.max(e.stunTimer, 4.0);
-          damageEnemy(e, 165 * p.damageMult, true);
+          damageIfHost(e, 165 * p.damageMult, true);
         }
       });
       for (let i = 0; i < 28; i++) {
         const ang = (Math.PI * 2 * i) / 28;
-        STATE.projectiles.push({
+        pushUltShot({
           x: p.x, y: p.y, vx: Math.cos(ang) * 780, vy: Math.sin(ang) * 780,
           radius: 10, dmg: 145 * p.damageMult, pierce: 5, life: 1.4,
           color: '#f59e0b', isGold: true, crit: true, explode: 120
@@ -1931,11 +2772,11 @@ export function initGame(): void {
       STATE.enemies.forEach(e => {
         e.stunTimer = Math.max(e.stunTimer, 4.5);
         e.chillTimer = 5.0;
-        damageEnemy(e, 145 * p.damageMult, true);
+        damageIfHost(e, 145 * p.damageMult, true);
       });
       for (let i = 0; i < 36; i++) {
         const ang = (Math.PI * 2 * i) / 36;
-        STATE.projectiles.push({
+        pushUltShot({
           x: p.x, y: p.y, vx: Math.cos(ang) * 1050, vy: Math.sin(ang) * 1050,
           radius: 8.5, dmg: 140 * p.damageMult, pierce: 7, life: 1.5,
           color: '#e879f9', isGold: true, crit: true, homing: true, explode: 75
@@ -1950,7 +2791,7 @@ export function initGame(): void {
       spawnFloatingText(p.x, p.y - 24, '+90 HP & SIEGE OVERCLOCK!', '#34d399', 18);
       for (let i = 0; i < 36; i++) {
         const ang = (Math.PI * 2 * i) / 36;
-        STATE.projectiles.push({
+        pushUltShot({
           x: p.x, y: p.y, vx: Math.cos(ang) * 900, vy: Math.sin(ang) * 900,
           radius: 10, dmg: 155 * p.damageMult, pierce: 6, life: 1.45,
           color: '#10b981', isGold: true, crit: true, explode: 110
@@ -1965,11 +2806,11 @@ export function initGame(): void {
       STATE.enemies.forEach(e => {
         e.stunTimer = Math.max(e.stunTimer, 5.0);
         e.chillTimer = 5.0;
-        damageEnemy(e, 170 * p.damageMult, true);
+        damageIfHost(e, 170 * p.damageMult, true);
       });
       for (let i = 0; i < 40; i++) {
         const ang = (Math.PI * 2 * i) / 40;
-        STATE.projectiles.push({
+        pushUltShot({
           x: p.x, y: p.y, vx: Math.cos(ang) * 860, vy: Math.sin(ang) * 860,
           radius: 10, dmg: 170 * p.damageMult, pierce: 9, life: 1.7,
           color: '#d946ef', isGold: true, crit: true, bounce: true, homing: true, explode: 118
@@ -1985,11 +2826,11 @@ export function initGame(): void {
       STATE.enemies.forEach(e => {
         e.stunTimer = Math.max(e.stunTimer, 5.0);
         e.chillTimer = 6.0;
-        damageEnemy(e, 220 * p.damageMult, true);
+        damageIfHost(e, 220 * p.damageMult, true);
       });
       for (let i = 0; i < 48; i++) {
         const ang = (Math.PI * 2 * i) / 48;
-        STATE.projectiles.push({
+        pushUltShot({
           x: p.x, y: p.y, vx: Math.cos(ang) * 1020, vy: Math.sin(ang) * 1020,
           radius: 10.5, dmg: 195 * p.damageMult, pierce: 10, life: 1.8,
           color: '#fbbf24', isGold: true, crit: true, bounce: true, homing: true, chill: true, explode: 130
@@ -2001,7 +2842,7 @@ export function initGame(): void {
     const count = 24;
     for (let i = 0; i < count; i++) {
       const ang = (Math.PI * 2 * i) / count;
-      STATE.projectiles.push({
+      pushUltShot({
         x: p.x,
         y: p.y,
         vx: Math.cos(ang) * 800,
@@ -2019,6 +2860,10 @@ export function initGame(): void {
   }
 
   function damageEnemy(enemy: EnemyEntity, amount: number, isCrit = false): void {
+    if (COOP.active && COOP.role === 'guest') {
+      enemy.hitFlash = 0.08;
+      return;
+    }
     enemy.hp -= amount;
     enemy.hitFlash = 0.08;
     if (isCrit) {
@@ -2266,6 +3111,9 @@ export function initGame(): void {
       p.gold += lastBonusGold;
       p.hp = Math.min(p.maxHp, p.hp + 25);
       p.ultCharge = Math.min(100, p.ultCharge + 35);
+      if (COOP.active) {
+        COOP.teamPulseOut += 1;
+      }
       updateHUD();
 
       let unlockCalloutHtml = '';
@@ -2294,7 +3142,10 @@ export function initGame(): void {
       feedbackTitle.className = 'font-display font-extrabold text-emerald-300 text-sm sm:text-base tracking-wide';
       feedbackTitle.textContent = 'CORRECT! — OST SOLUTION VERIFIED';
       diagnosisText.className = 'text-xs sm:text-sm text-emerald-100 mt-1 leading-[1.7]';
-      diagnosisText.innerHTML = `Great job! You earned <span class="text-amber-300 font-bold">+${lastBonusGold} ⬡ Scrap</span>, <span class="text-emerald-300 font-bold">+25 HP</span>, <span class="text-cyan-300 font-bold">+35% Ultimate</span>, and an <span class="text-amber-300 font-bold">X-Stun Shockwave</span> upon continuing.${unlockCalloutHtml}`;
+      const coopPulseNote = COOP.active
+        ? ' + <span class="text-cyan-300 font-bold">Co-op Team Pulse (+18 HP &amp; Stun for Teammate)</span>'
+        : '';
+      diagnosisText.innerHTML = `Great job! You earned <span class="text-amber-300 font-bold">+${lastBonusGold} ⬡ Scrap</span>, <span class="text-emerald-300 font-bold">+25 HP</span>, <span class="text-cyan-300 font-bold">+35% Ultimate</span>, and an <span class="text-amber-300 font-bold">X-Stun Shockwave</span>${coopPulseNote} upon continuing.${unlockCalloutHtml}`;
       stepsContainer.innerHTML = stepHtml;
       continueBtn.className =
         'px-5 py-2.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-display font-extrabold text-sm shadow-lg transition cursor-pointer';
@@ -2323,6 +3174,7 @@ export function initGame(): void {
       const p = STATE.player;
       p.deaths += 1;
       const isFatal = p.deaths >= p.maxDeaths;
+      const canReviveCoop = COOP.active && COOP.partner.connected && !COOP.partner.downed;
       if (isFatal) {
         p.hp = 0;
       } else {
@@ -2337,14 +3189,16 @@ export function initGame(): void {
       feedbackIcon.textContent = '❌';
       feedbackTitle.className = 'font-display font-extrabold text-rose-300 text-sm sm:text-base tracking-wide';
       feedbackTitle.textContent = isFatal
-        ? 'INCORRECT — 5TH STRIKE! SUIT INTEGRITY DEPLETED (0%)'
+        ? canReviveCoop
+          ? 'INCORRECT — 5TH STRIKE! DOWNED UNTIL NEXT WAVE'
+          : 'INCORRECT — 5TH STRIKE! SUIT INTEGRITY DEPLETED (0%)'
         : `INCORRECT — SUIT INTEGRITY -20% (${integrityPct}% MAX HP • ${remainingLives} ${remainingLives === 1 ? 'LIFE' : 'LIVES'} LEFT)`;
       diagnosisText.className = 'text-xs sm:text-sm text-rose-100 mt-1 leading-[1.85]';
       diagnosisText.innerHTML = option.reason;
       stepsContainer.innerHTML = stepHtml;
       continueBtn.className =
         'px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display font-extrabold text-sm shadow-lg transition cursor-pointer';
-      continueBtn.textContent = isFatal ? 'View Results (Enter) ▶' : 'Continue Battle (Enter) ▶';
+      continueBtn.textContent = isFatal && !canReviveCoop ? 'View Results (Enter) ▶' : 'Continue Battle (Enter) ▶';
       feedbackBox.classList.remove('hidden');
     }
   }
@@ -2357,6 +3211,13 @@ export function initGame(): void {
     if (!p) return;
 
     if (!lastAnswerCorrect && p.deaths >= p.maxDeaths) {
+      if (COOP.active && COOP.partner.connected && !COOP.partner.downed) {
+        COOP.downed = true;
+        p.invulnTimer = 999;
+        STATE.mode = 'PLAYING';
+        spawnFloatingText(p.x, p.y - 44, 'DOWNED — SURVIVE UNTIL NEXT WAVE!', '#fbbf24', 17);
+        return;
+      }
       endGame(false);
       return;
     }
@@ -2546,6 +3407,16 @@ export function initGame(): void {
   byId('btnNextWave').addEventListener('click', () => {
     byId('upgradeModal').classList.add('hidden');
     STATE.mode = 'PLAYING';
+    if (COOP.active && COOP.role === 'guest') {
+      spawnFloatingText(
+        STATE.player?.x ?? arenaW() / 2,
+        (STATE.player?.y ?? arenaH() / 2) - 42,
+        'READY! SYNCING WITH HOST WAVE...',
+        '#22d3ee',
+        16
+      );
+      return;
+    }
     startWave(STATE.wave + 1);
   });
 
@@ -2582,7 +3453,7 @@ export function initGame(): void {
     byId('hudHeroName').textContent = p.hero.name;
     byId('hudLevelBadge').textContent = `LVL ${p.level}`;
     byId('hudHpBar').style.width = `${Math.max(0, (p.hp / p.maxHp) * 100)}%`;
-    byId('hudHpText').textContent = `${Math.ceil(p.hp)} / ${p.maxHp}`;
+    byId('hudHpText').textContent = COOP.downed ? 'DOWNED' : `${Math.ceil(p.hp)} / ${p.maxHp}`;
     byId('hudXpBar').style.width = `${Math.min(100, (p.xp / p.xpToNext) * 100)}%`;
 
     const livesEl = byId('hudLivesPips');
@@ -2640,6 +3511,26 @@ export function initGame(): void {
       <span>INTEGRITY ${Math.max(0, 100 - p.deaths * 20)}%</span>
     `;
 
+    const partnerCard = byId('hudCoopPartnerCard');
+    if (COOP.active) {
+      partnerCard.classList.remove('hidden');
+      byId('hudCoopRoomTag').textContent = `RM ${COOP.roomCode || ''}`;
+      byId('hudPartnerName').textContent = COOP.partner.name;
+      const phpPct = COOP.partner.downed
+        ? 0
+        : Math.max(0, Math.min(100, (COOP.partner.hp / Math.max(1, COOP.partner.maxHp)) * 100));
+      byId('hudPartnerHpBar').style.width = `${phpPct}%`;
+      byId('hudPartnerHpText').textContent = !COOP.partner.connected
+        ? 'LEFT'
+        : COOP.partner.downed
+          ? 'DOWNED'
+          : COOP.partner.solving
+            ? 'OST...'
+            : `${Math.ceil(COOP.partner.hp)}/${COOP.partner.maxHp}`;
+    } else {
+      partnerCard.classList.add('hidden');
+    }
+
     if (STATE.wave === 10) {
       const tokar = STATE.enemies.find(e => e.bossLabel === 'TOKAR');
       const baker = STATE.enemies.find(e => e.bossLabel === 'BAKER');
@@ -2688,14 +3579,29 @@ export function initGame(): void {
   }
 
   function endGame(victory: boolean): void {
+    if (STATE.mode === 'END') return;
     STATE.mode = 'END';
     syncRunToCloud(victory);
 
+    const wasCoop = COOP.active;
+    if (COOP.active) {
+      if (COOP.role === 'host') {
+        coopManager.sendHostFrame(buildHostSyncFrame(), true);
+        void coopManager.endCoopMatch();
+      }
+    }
+
     byId('endIcon').textContent = victory ? '🏆' : '💀';
-    byId('endTitle').textContent = victory ? 'ARENA CONQUERED!' : 'SUIT INTEGRITY DEPLETED';
+    byId('endTitle').textContent = victory
+      ? wasCoop ? 'CO-OP ARENA CONQUERED!' : 'ARENA CONQUERED!'
+      : 'SUIT INTEGRITY DEPLETED';
     byId('endSubtitle').textContent = victory
-      ? 'Legendary! You defeated all 10 Alien Species and Mega-Aliens TOKAR & BAKER!'
-      : 'Your suit integrity hit 0% after 5 failures/deaths. Re-deploy and sharpen your OST Playbook skills!';
+      ? wasCoop
+        ? `Legendary teamwork with ${COOP.partner.name}! You defeated TOKAR & BAKER together!`
+        : 'Legendary! You defeated all 10 Alien Species and Mega-Aliens TOKAR & BAKER!'
+      : wasCoop
+        ? 'Both Co-op operatives fell in battle. Re-deploy and sharpen your OST Playbook skills!'
+        : 'Your suit integrity hit 0% after 5 failures/deaths. Re-deploy and sharpen your OST Playbook skills!';
     byId('endWave').textContent = `${STATE.wave} / ${STATE.maxWaves}`;
     byId('endKills').textContent = `${STATE.stats.kills}`;
 
@@ -2732,11 +3638,124 @@ export function initGame(): void {
   // =========================================================================
   // 17. MAIN SIMULATION STEP
   // =========================================================================
+  function stepCoopBackgroundSimulation(dt: number): void {
+    const p = STATE.player;
+    if (!p || !COOP.active) return;
+
+    // Grant local player stasis shield while solving an OST Breach or in Armory
+    if (STATE.mode !== 'PLAYING' && !COOP.downed) {
+      p.invulnTimer = Math.max(p.invulnTimer, 0.35);
+    }
+
+    // Interpolate Partner position smoothly
+    if (COOP.partner.connected) {
+      const prevX = COOP.partner.x;
+      const prevY = COOP.partner.y;
+      const lerpAmt = Math.min(1, dt * 15);
+      COOP.partner.x += (COOP.partner.targetX - COOP.partner.x) * lerpAmt;
+      COOP.partner.y += (COOP.partner.targetY - COOP.partner.y) * lerpAmt;
+      const moved = Math.hypot(COOP.partner.x - prevX, COOP.partner.y - prevY);
+      COOP.partner.isMoving = moved > 0.35;
+      if (COOP.partner.isMoving) {
+        COOP.partner.walkCycle += dt * 14;
+      }
+      COOP.partner.orbitAngle += dt * 3.5;
+    }
+
+    if (COOP.role === 'host') {
+      // While host is in MATH/UPGRADE/SHOP modal, enemies keep battling partner cleanly
+      if (STATE.mode !== 'PLAYING') {
+        STATE.time += dt;
+        if (STATE.mode !== 'SHOP') {
+          STATE.waveTimer = Math.max(0, STATE.waveTimer - dt);
+        }
+        const icfg = getIntensityCfg();
+        const targetActiveEnemies = Math.max(
+          10,
+          Math.round(Math.min(68, 18 + STATE.wave * 4) * icfg.countMult * 1.25)
+        );
+        const spawnInterval = Math.max(0.1, (0.72 - STATE.wave * 0.045) / (icfg.rateMult * 1.15));
+        STATE.spawnAccumulator += dt;
+        if (STATE.spawnAccumulator >= spawnInterval && STATE.enemies.length < targetActiveEnemies) {
+          STATE.spawnAccumulator = 0;
+          spawnAlienByLevel(pickAlienLevelForWave(STATE.wave));
+        }
+
+        for (let i = STATE.projectiles.length - 1; i >= 0; i--) {
+          const proj = STATE.projectiles[i];
+          proj.life -= dt;
+          if (proj.life <= 0) {
+            STATE.projectiles.splice(i, 1);
+            continue;
+          }
+          proj.x += proj.vx * dt;
+          proj.y += proj.vy * dt;
+          for (const e of STATE.enemies) {
+            if (e.dead || (proj.hitSet && proj.hitSet.has(e))) continue;
+            if (Math.hypot(e.x - proj.x, e.y - proj.y) <= e.radius + proj.radius) {
+              if (proj.hitSet) proj.hitSet.add(e);
+              damageEnemy(e, proj.dmg, proj.crit);
+              if (proj.chill) e.chillTimer = 2.6;
+              proj.pierce -= 1;
+              if (proj.pierce <= 0) {
+                proj.life = 0;
+                break;
+              }
+            }
+          }
+        }
+
+        for (let i = STATE.enemies.length - 1; i >= 0; i--) {
+          const e = STATE.enemies[i];
+          if (e.dead) {
+            STATE.enemies.splice(i, 1);
+            continue;
+          }
+          if (e.hitFlash > 0) e.hitFlash -= dt;
+          if (e.stunTimer > 0) {
+            e.stunTimer -= dt;
+            continue;
+          }
+          if (e.chillTimer > 0) e.chillTimer -= dt;
+          const target = getNearestTargetPosition(e.x, e.y);
+          if (!target) continue;
+          const ang = Math.atan2(target.y - e.y, target.x - e.x);
+          const spd = e.speed * (e.chillTimer > 0 ? 0.55 : 1.0);
+          e.x += Math.cos(ang) * spd * dt;
+          e.y += Math.sin(ang) * spd * dt;
+          e.legPhase += dt * (spd * 0.085);
+        }
+
+        for (let i = STATE.gems.length - 1; i >= 0; i--) {
+          const g = STATE.gems[i];
+          if (COOP.partner.connected && !COOP.partner.downed && Math.hypot(COOP.partner.x - g.x, COOP.partner.y - g.y) < 44) {
+            STATE.gems.splice(i, 1);
+          }
+        }
+        for (let i = STATE.crates.length - 1; i >= 0; i--) {
+          const c = STATE.crates[i];
+          if (COOP.partner.connected && !COOP.partner.downed && Math.hypot(COOP.partner.x - c.x, COOP.partner.y - c.y) < 42) {
+            STATE.crates.splice(i, 1);
+          }
+        }
+      }
+      coopManager.sendHostFrame(buildHostSyncFrame());
+    } else if (COOP.role === 'guest') {
+      coopManager.sendGuestFrame(buildGuestSyncFrame());
+    }
+    updateHUD();
+  }
+
   function update(dt: number): void {
     if (STATE.mode !== 'PLAYING' || !STATE.player) return;
 
     STATE.time += dt;
-    STATE.waveTimer -= dt;
+    if (COOP.active && COOP.role === 'guest') {
+      // Guest uses Host-driven timer, smoothed subtly locally between frames
+      STATE.waveTimer = Math.max(0, STATE.waveTimer - dt);
+    } else {
+      STATE.waveTimer -= dt;
+    }
     if (STATE.cameraShake > 0) STATE.cameraShake = Math.max(0, STATE.cameraShake - dt * 28);
 
     const p = STATE.player;
@@ -2744,16 +3763,22 @@ export function initGame(): void {
     for (const mark of STATE.breachTriggers) {
       if (STATE.waveTimer <= mark && !STATE.triggeredBreaches.has(mark)) {
         STATE.triggeredBreaches.add(mark);
-        const mins = Math.floor(mark / 60);
-        const secs = mark % 60;
-        openQuadraticBreach(`TIMED BREACH (${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')})`, false);
-        return;
+        if (!COOP.downed) {
+          const mins = Math.floor(mark / 60);
+          const secs = mark % 60;
+          openQuadraticBreach(`TIMED BREACH (${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')})`, false);
+          return;
+        }
       }
     }
 
     if (STATE.waveTimer <= 0) {
       STATE.waveTimer = 0;
       updateHUD();
+      if (COOP.active && COOP.downed && COOP.partner.connected && !COOP.partner.downed) {
+        // Wait for surviving partner to complete wave & advance
+        return;
+      }
       openQuadraticBreach(`WAVE ${STATE.wave} EXTRACTION BREACH`, true);
       return;
     }
@@ -2763,76 +3788,84 @@ export function initGame(): void {
     if (p.recoil > 0) p.recoil = Math.max(0, p.recoil - dt * 26);
     p.orbitAngle += dt * 3.5;
 
-    if (p.auraDmg > 0 && p.auraInterval > 0) {
-      p.auraTimer -= dt;
-      if (p.auraTimer <= 0) {
-        p.auraTimer = p.auraInterval;
-        const rad = p.auraRadius * p.areaMult;
-        STATE.shockwaves.push({ x: p.x, y: p.y, radius: 18, maxRadius: rad, color: p.hero.visor, alpha: 0.55 });
-        for (const e of STATE.enemies) {
-          if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= rad + e.radius) {
-            damageEnemy(e, p.auraDmg * p.damageMult, false);
+    if (!COOP.downed) {
+      if (p.auraDmg > 0 && p.auraInterval > 0) {
+        p.auraTimer -= dt;
+        if (p.auraTimer <= 0) {
+          p.auraTimer = p.auraInterval;
+          const rad = p.auraRadius * p.areaMult;
+          STATE.shockwaves.push({ x: p.x, y: p.y, radius: 18, maxRadius: rad, color: p.hero.visor, alpha: 0.55 });
+          if (!COOP.active || COOP.role === 'host') {
+            for (const e of STATE.enemies) {
+              if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) <= rad + e.radius) {
+                damageEnemy(e, p.auraDmg * p.damageMult, false);
+              }
+            }
           }
         }
       }
-    }
 
-    if (p.regen > 0 && p.hp < p.maxHp) {
-      p.hp = Math.min(p.maxHp, p.hp + p.regen * dt);
-    }
-
-    if (p.dashCharges < p.maxDashes) {
-      p.dashRechargeTimer += dt;
-      if (p.dashRechargeTimer >= p.dashCooldownBase) {
-        p.dashRechargeTimer = 0;
-        p.dashCharges += 1;
+      if (p.regen > 0 && p.hp < p.maxHp) {
+        p.hp = Math.min(p.maxHp, p.hp + p.regen * dt);
       }
-    }
 
-    let moveX = 0;
-    let moveY = 0;
-    p.isMoving = false;
-    if (p.dashActiveTimer > 0) {
-      p.dashActiveTimer -= dt;
-      p.isMoving = true;
-      const dashSpd = 800;
-      p.x += p.dashDirX * dashSpd * dt;
-      p.y += p.dashDirY * dashSpd * dt;
-      STATE.particles.push({
-        x: p.x,
-        y: p.y,
-        vx: 0,
-        vy: 0,
-        life: 0.18,
-        maxLife: 0.18,
-        size: 13,
-        color: '#38bdf8'
-      });
-    } else {
-      if (STATE.keys['KeyW'] || STATE.keys['ArrowUp']) moveY -= 1;
-      if (STATE.keys['KeyS'] || STATE.keys['ArrowDown']) moveY += 1;
-      if (STATE.keys['KeyA'] || STATE.keys['ArrowLeft']) moveX -= 1;
-      if (STATE.keys['KeyD'] || STATE.keys['ArrowRight']) moveX += 1;
-      if (STATE.joystick.active) {
-        moveX = STATE.joystick.dx;
-        moveY = STATE.joystick.dy;
+      if (p.dashCharges < p.maxDashes) {
+        p.dashRechargeTimer += dt;
+        if (p.dashRechargeTimer >= p.dashCooldownBase) {
+          p.dashRechargeTimer = 0;
+          p.dashCharges += 1;
+        }
       }
-      const len = Math.hypot(moveX, moveY);
-      if (len > 0.01) {
+
+      let moveX = 0;
+      let moveY = 0;
+      p.isMoving = false;
+      if (p.dashActiveTimer > 0) {
+        p.dashActiveTimer -= dt;
         p.isMoving = true;
-        const nx = moveX / len;
-        const ny = moveY / len;
-        const spd = p.baseSpeed * p.speedMult;
-        p.x += nx * spd * dt;
-        p.y += ny * spd * dt;
-        p.walkCycle += dt * 14;
+        const dashSpd = 800;
+        p.x += p.dashDirX * dashSpd * dt;
+        p.y += p.dashDirY * dashSpd * dt;
+        STATE.particles.push({
+          x: p.x,
+          y: p.y,
+          vx: 0,
+          vy: 0,
+          life: 0.18,
+          maxLife: 0.18,
+          size: 13,
+          color: '#38bdf8'
+        });
+      } else {
+        if (STATE.keys['KeyW'] || STATE.keys['ArrowUp']) moveY -= 1;
+        if (STATE.keys['KeyS'] || STATE.keys['ArrowDown']) moveY += 1;
+        if (STATE.keys['KeyA'] || STATE.keys['ArrowLeft']) moveX -= 1;
+        if (STATE.keys['KeyD'] || STATE.keys['ArrowRight']) moveX += 1;
+        if (STATE.joystick.active) {
+          moveX = STATE.joystick.dx;
+          moveY = STATE.joystick.dy;
+        }
+        const len = Math.hypot(moveX, moveY);
+        if (len > 0.01) {
+          p.isMoving = true;
+          const nx = moveX / len;
+          const ny = moveY / len;
+          const spd = p.baseSpeed * p.speedMult;
+          p.x += nx * spd * dt;
+          p.y += ny * spd * dt;
+          p.walkCycle += dt * 14;
+        }
       }
+    } else {
+      p.isMoving = false;
     }
 
+    const curW = arenaW();
+    const curH = arenaH();
     const margin = 28;
-    const topHudOffset = STATE.height <= 540 ? 44 : 56;
-    p.x = Math.max(margin, Math.min(STATE.width - margin, p.x));
-    p.y = Math.max(margin + topHudOffset, Math.min(STATE.height - margin, p.y));
+    const topHudOffset = !COOP.active && STATE.height <= 540 ? 44 : 56;
+    p.x = Math.max(margin, Math.min(curW - margin, p.x));
+    p.y = Math.max(margin + topHudOffset, Math.min(curH - margin, p.y));
 
     let nearestEnemy: EnemyEntity | null = null;
     let nearestDist = Infinity;
@@ -2850,70 +3883,80 @@ export function initGame(): void {
       p.facingAngle = Math.atan2(STATE.mouse.y - p.y, STATE.mouse.x - p.x);
     }
 
-    const effectiveRateMult = p.fireRateMult * (p.overclockTimer > 0 ? 2.5 : 1.0);
-    for (const wSlot of STATE.weapons) {
-      const meta = WEAPON_CATALOG[wSlot.id];
-      const tStyle = TIER_STYLES[wSlot.tier] || TIER_STYLES[1];
-      wSlot.cooldown -= dt * effectiveRateMult;
-      if (wSlot.cooldown <= 0 && (STATE.enemies.length > 0 || !STATE.autoAim)) {
-        wSlot.cooldown = meta.rate * tStyle.rateMult;
-        p.recoil = 6.5;
-        sfx.play('shoot');
+    if (!COOP.downed) {
+      const effectiveRateMult = p.fireRateMult * (p.overclockTimer > 0 ? 2.5 : 1.0);
+      for (const wSlot of STATE.weapons) {
+        const meta = WEAPON_CATALOG[wSlot.id];
+        const tStyle = TIER_STYLES[wSlot.tier] || TIER_STYLES[1];
+        wSlot.cooldown -= dt * effectiveRateMult;
+        if (wSlot.cooldown <= 0 && (STATE.enemies.length > 0 || !STATE.autoAim)) {
+          wSlot.cooldown = meta.rate * tStyle.rateMult;
+          p.recoil = 6.5;
+          sfx.play('shoot');
 
-        const totalCount = meta.count + p.bonusProjectiles + tStyle.extraCount;
-        const baseAngle = p.facingAngle;
+          const totalCount = meta.count + p.bonusProjectiles + tStyle.extraCount;
+          const baseAngle = p.facingAngle;
 
-        for (let i = 0; i < totalCount; i++) {
-          const offsetIndex = i - (totalCount - 1) / 2;
-          const ang = baseAngle + offsetIndex * (meta.spread || 0.09) + (Math.random() - 0.5) * 0.03;
-          const isCrit = Math.random() < p.critChance || wSlot.tier === 4;
-          const dmg = meta.dmg * tStyle.dmgMult * p.damageMult * (isCrit ? p.critMult : 1.0);
-          const spd = meta.speed * p.projSpeedMult * (wSlot.tier === 4 ? 1.25 : 1.0);
+          for (let i = 0; i < totalCount; i++) {
+            const offsetIndex = i - (totalCount - 1) / 2;
+            const ang = baseAngle + offsetIndex * (meta.spread || 0.09) + (Math.random() - 0.5) * 0.03;
+            const isCrit = Math.random() < p.critChance || wSlot.tier === 4;
+            const dmg = meta.dmg * tStyle.dmgMult * p.damageMult * (isCrit ? p.critMult : 1.0);
+            const spd = meta.speed * p.projSpeedMult * (wSlot.tier === 4 ? 1.25 : 1.0);
 
-          const muzzleDist = isMobileLandscape() ? 17 : 24;
-          STATE.projectiles.push({
-            x: p.x + Math.cos(ang) * muzzleDist,
-            y: p.y + Math.sin(ang) * muzzleDist,
-            vx: Math.cos(ang) * spd,
-            vy: Math.sin(ang) * spd,
-            radius: wSlot.tier === 4 ? 8.5 : 4.5 + wSlot.tier * 0.8,
-            dmg,
-            pierce: meta.pierce + p.bonusPierce + tStyle.extraPierce,
-            life: 1.55,
-            color: tStyle.color,
-            isGold: wSlot.tier === 4,
-            crit: isCrit,
-            chill: !!meta.chill,
-            homing: !!meta.homing || wSlot.tier === 4,
-            bounce: !!meta.bounce,
-            explode: Math.max(meta.explode || 0, tStyle.goldExplode) * p.areaMult,
-            hitSet: new Set()
-          });
+            const muzzleDist = !COOP.active && isMobileLandscape() ? 17 : 24;
+            const shotObj = {
+              x: p.x + Math.cos(ang) * muzzleDist,
+              y: p.y + Math.sin(ang) * muzzleDist,
+              vx: Math.cos(ang) * spd,
+              vy: Math.sin(ang) * spd,
+              radius: wSlot.tier === 4 ? 8.5 : 4.5 + wSlot.tier * 0.8,
+              dmg,
+              pierce: meta.pierce + p.bonusPierce + tStyle.extraPierce,
+              life: 1.55,
+              color: tStyle.color,
+              isGold: wSlot.tier === 4,
+              crit: isCrit,
+              chill: !!meta.chill,
+              homing: !!meta.homing || wSlot.tier === 4,
+              bounce: !!meta.bounce,
+              explode: Math.max(meta.explode || 0, tStyle.goldExplode) * p.areaMult,
+              hitSet: new Set<EnemyEntity>()
+            };
+            STATE.projectiles.push(shotObj);
+            enqueueCoopShot(shotObj);
+          }
         }
       }
-    }
 
-    if (p.orbitShields > 0) {
-      const orbitR = isMobileLandscape() ? 42 : 58;
-      for (let i = 0; i < p.orbitShields; i++) {
-        const a = p.orbitAngle + (Math.PI * 2 * i) / p.orbitShields;
-        const sx = p.x + Math.cos(a) * orbitR;
-        const sy = p.y + Math.sin(a) * orbitR;
-        for (const e of STATE.enemies) {
-          if (Math.hypot(e.x - sx, e.y - sy) < e.radius + 14) {
-            damageEnemy(e, 45 * p.damageMult * dt * 5, false);
+      if (p.orbitShields > 0) {
+        const orbitR = !COOP.active && isMobileLandscape() ? 42 : 58;
+        for (let i = 0; i < p.orbitShields; i++) {
+          const a = p.orbitAngle + (Math.PI * 2 * i) / p.orbitShields;
+          const sx = p.x + Math.cos(a) * orbitR;
+          const sy = p.y + Math.sin(a) * orbitR;
+          if (!COOP.active || COOP.role === 'host') {
+            for (const e of STATE.enemies) {
+              if (Math.hypot(e.x - sx, e.y - sy) < e.radius + 14) {
+                damageEnemy(e, 45 * p.damageMult * dt * 5, false);
+              }
+            }
           }
         }
       }
     }
 
-    const icfg = getIntensityCfg();
-    const targetActiveEnemies = Math.max(10, Math.round(Math.min(68, 18 + STATE.wave * 4) * icfg.countMult));
-    const spawnInterval = Math.max(0.1, (0.72 - STATE.wave * 0.045) / icfg.rateMult);
-    STATE.spawnAccumulator += dt;
-    if (STATE.spawnAccumulator >= spawnInterval && STATE.enemies.length < targetActiveEnemies) {
-      STATE.spawnAccumulator = 0;
-      spawnAlienByLevel(pickAlienLevelForWave(STATE.wave));
+    const isHostOrSolo = !COOP.active || COOP.role === 'host';
+    if (isHostOrSolo) {
+      const icfg = getIntensityCfg();
+      const coopDensity = COOP.active ? 1.3 : 1.0;
+      const targetActiveEnemies = Math.max(10, Math.round(Math.min(68, 18 + STATE.wave * 4) * icfg.countMult * coopDensity));
+      const spawnInterval = Math.max(0.1, (0.72 - STATE.wave * 0.045) / (icfg.rateMult * (COOP.active ? 1.2 : 1.0)));
+      STATE.spawnAccumulator += dt;
+      if (STATE.spawnAccumulator >= spawnInterval && STATE.enemies.length < targetActiveEnemies) {
+        STATE.spawnAccumulator = 0;
+        spawnAlienByLevel(pickAlienLevelForWave(STATE.wave));
+      }
     }
 
     for (let i = STATE.projectiles.length - 1; i >= 0; i--) {
@@ -2951,24 +3994,30 @@ export function initGame(): void {
       }
 
       if (proj.bounce) {
-        const bounceTop = STATE.height <= 540 ? 46 : 60;
-        if (proj.x < 10 || proj.x > STATE.width - 10) proj.vx *= -1;
-        if (proj.y < bounceTop || proj.y > STATE.height - 10) proj.vy *= -1;
+        const bounceTop = !COOP.active && STATE.height <= 540 ? 46 : 60;
+        if (proj.x < 10 || proj.x > curW - 10) proj.vx *= -1;
+        if (proj.y < bounceTop || proj.y > curH - 10) proj.vy *= -1;
       }
 
       for (const e of STATE.enemies) {
         if (e.dead || (proj.hitSet && proj.hitSet.has(e))) continue;
         if (Math.hypot(e.x - proj.x, e.y - proj.y) <= e.radius + proj.radius) {
           if (proj.hitSet) proj.hitSet.add(e);
-          damageEnemy(e, proj.dmg, proj.crit);
-          if (proj.chill) e.chillTimer = 2.6;
+          if (isHostOrSolo && proj.dmg > 0) {
+            damageEnemy(e, proj.dmg, proj.crit);
+            if (proj.chill) e.chillTimer = 2.6;
+          } else {
+            e.hitFlash = 0.08;
+          }
           sfx.play('hit');
 
           if (proj.explode > 0) {
             STATE.shockwaves.push({ x: proj.x, y: proj.y, radius: 8, maxRadius: proj.explode, color: proj.color, alpha: 0.85 });
-            for (const other of STATE.enemies) {
-              if (!other.dead && other !== e && Math.hypot(other.x - proj.x, other.y - proj.y) <= proj.explode + other.radius) {
-                damageEnemy(other, proj.dmg * 0.65, false);
+            if (isHostOrSolo && proj.dmg > 0) {
+              for (const other of STATE.enemies) {
+                if (!other.dead && other !== e && Math.hypot(other.x - proj.x, other.y - proj.y) <= proj.explode + other.radius) {
+                  damageEnemy(other, proj.dmg * 0.65, false);
+                }
               }
             }
           }
@@ -2995,7 +4044,10 @@ export function initGame(): void {
       }
       if (e.chillTimer > 0) e.chillTimer -= dt;
 
-      const angleToPlayer = Math.atan2(p.y - e.y, p.x - e.x);
+      const target = getNearestTargetPosition(e.x, e.y);
+      const tx = target ? target.x : p.x;
+      const ty = target ? target.y : p.y;
+      const angleToPlayer = Math.atan2(ty - e.y, tx - e.x);
       const speedMult = e.chillTimer > 0 ? 0.55 : 1.0;
       const moveSpd = e.speed * speedMult;
 
@@ -3003,7 +4055,7 @@ export function initGame(): void {
       e.y += Math.sin(angleToPlayer) * moveSpd * dt;
       e.legPhase += dt * (moveSpd * 0.085);
 
-      if (e.shootCd < 100) {
+      if (isHostOrSolo && e.shootCd < 100) {
         e.shootTimer -= dt;
         if (e.shootTimer <= 0) {
           e.shootTimer = e.shootCd;
@@ -3032,13 +4084,13 @@ export function initGame(): void {
         }
       }
 
-      if (Math.hypot(e.x - p.x, e.y - p.y) < e.radius + p.radius - 3) {
+      if (!COOP.downed && Math.hypot(e.x - p.x, e.y - p.y) < e.radius + p.radius - 3) {
         handlePlayerDamage(e.dmg);
         if ((STATE.mode as string) === 'END') return;
       }
     }
 
-    if (STATE.wave === 10) {
+    if (isHostOrSolo && STATE.wave === 10) {
       const bossesAlive = STATE.enemies.some(e => e.isBoss);
       if (!bossesAlive) {
         endGame(true);
@@ -3055,15 +4107,24 @@ export function initGame(): void {
         STATE.enemyProjectiles.splice(i, 1);
         continue;
       }
-      if (Math.hypot(ep.x - p.x, ep.y - p.y) < ep.radius + p.radius - 3) {
+      if (!COOP.downed && Math.hypot(ep.x - p.x, ep.y - p.y) < ep.radius + p.radius - 3) {
         handlePlayerDamage(ep.dmg);
         STATE.enemyProjectiles.splice(i, 1);
         if ((STATE.mode as string) === 'END') return;
       }
     }
 
+    const nowSec = performance.now() / 1000;
     for (let i = STATE.gems.length - 1; i >= 0; i--) {
       const g = STATE.gems[i];
+      if (isHostOrSolo && COOP.active && COOP.partner.connected && !COOP.partner.downed) {
+        const pd = Math.hypot(COOP.partner.x - g.x, COOP.partner.y - g.y);
+        if (pd < 40) {
+          STATE.gems.splice(i, 1);
+          continue;
+        }
+      }
+      if (COOP.downed) continue;
       const dist = Math.hypot(p.x - g.x, p.y - g.y);
       if (dist < p.magnetRadius || g.magnetized) {
         const ang = Math.atan2(p.y - g.y, p.x - g.x);
@@ -3073,6 +4134,10 @@ export function initGame(): void {
       if (dist < p.radius + 14) {
         p.xp += g.xp;
         p.gold += g.gold;
+        if (COOP.active && COOP.role === 'guest') {
+          const key = `${Math.round(g.x / 18)}_${Math.round(g.y / 18)}`;
+          COOP.recentPickupUntil.set(key, nowSec + 1.8);
+        }
         sfx.play('xp');
         STATE.gems.splice(i, 1);
 
@@ -3091,7 +4156,17 @@ export function initGame(): void {
     for (let i = STATE.crates.length - 1; i >= 0; i--) {
       const c = STATE.crates[i];
       c.pulse += dt * 4;
-      if (Math.hypot(p.x - c.x, p.y - c.y) < p.radius + 22) {
+      if (isHostOrSolo && COOP.active && COOP.partner.connected && !COOP.partner.downed) {
+        if (Math.hypot(COOP.partner.x - c.x, COOP.partner.y - c.y) < 40) {
+          STATE.crates.splice(i, 1);
+          continue;
+        }
+      }
+      if (!COOP.downed && Math.hypot(p.x - c.x, p.y - c.y) < p.radius + 22) {
+        if (COOP.active && COOP.role === 'guest') {
+          const key = `${Math.round(c.x / 24)}_${Math.round(c.y / 24)}`;
+          COOP.recentCrateUntil.set(key, nowSec + 3.0);
+        }
         STATE.crates.splice(i, 1);
         openQuadraticBreach('OST SUPPLY CACHE BREACH', false);
         return;
@@ -3118,43 +4193,57 @@ export function initGame(): void {
       if (ft.life <= 0) STATE.floatingTexts.splice(i, 1);
     }
 
-    updateHUD();
+    if (COOP.active) {
+      stepCoopBackgroundSimulation(dt);
+    } else {
+      updateHUD();
+    }
   }
 
   // =========================================================================
   // 18. 2.5D ILLUSTRATED RENDERER
   // =========================================================================
   function drawArenaFloor(): void {
+    const w = arenaW();
+    const h = arenaH();
     ctx.fillStyle = '#06100d';
-    ctx.fillRect(0, 0, STATE.width, STATE.height);
+    ctx.fillRect(0, 0, w, h);
 
-    const cx = STATE.width / 2;
-    const cy = STATE.height / 2;
-    const maxR = Math.max(STATE.width, STATE.height) * 0.68;
+    const cx = w / 2;
+    const cy = h / 2;
+    const maxR = Math.max(w, h) * 0.68;
     const bgGrad = ctx.createRadialGradient(cx, cy, 40, cx, cy, maxR);
     bgGrad.addColorStop(0, '#0f2a22');
     bgGrad.addColorStop(0.55, '#091813');
     bgGrad.addColorStop(1, '#040a08');
     ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, STATE.width, STATE.height);
+    ctx.fillRect(0, 0, w, h);
 
     ctx.strokeStyle = 'rgba(16, 185, 129, 0.065)';
     ctx.lineWidth = 1;
     const step = 64;
     ctx.beginPath();
-    for (let x = 0; x <= STATE.width; x += step) {
+    for (let x = 0; x <= w; x += step) {
       ctx.moveTo(x, 0);
-      ctx.lineTo(x, STATE.height);
+      ctx.lineTo(x, h);
     }
-    for (let y = 0; y <= STATE.height; y += step) {
+    for (let y = 0; y <= h; y += step) {
       ctx.moveTo(0, y);
-      ctx.lineTo(STATE.width, y);
+      ctx.lineTo(w, y);
     }
     ctx.stroke();
 
+    if (COOP.active) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.35)';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(4, 4, w - 8, h - 8);
+      ctx.restore();
+    }
+
     ctx.save();
     ctx.translate(cx, cy + 16);
-    const xSize = Math.min(STATE.width, STATE.height) * 0.22;
+    const xSize = Math.min(w, h) * 0.22;
 
     ctx.strokeStyle = 'rgba(16, 185, 129, 0.15)';
     ctx.lineWidth = 6;
@@ -3193,12 +4282,15 @@ export function initGame(): void {
     if (!STATE.player) return;
     ctx.save();
     ctx.translate(e.x, e.y);
-    if (isMobileLandscape()) {
+    if (!COOP.active && isMobileLandscape()) {
       ctx.scale(0.84, 0.84);
     }
 
     const r = e.radius;
-    const angle = Math.atan2(STATE.player.y - e.y, STATE.player.x - e.x);
+    const target = getNearestTargetPosition(e.x, e.y);
+    const tx = target ? target.x : STATE.player.x;
+    const ty = target ? target.y : STATE.player.y;
+    const angle = Math.atan2(ty - e.y, tx - e.x);
 
     ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
     ctx.beginPath();
@@ -3376,20 +4468,38 @@ export function initGame(): void {
     ctx.restore();
   }
 
-  function drawFullBody25DOperative(p: PlayerState): void {
+  function drawFullBody25DOperative(
+    p: {
+      x: number;
+      y: number;
+      hero: OperativeHero;
+      facingAngle: number;
+      walkCycle: number;
+      isMoving: boolean;
+      recoil: number;
+      invulnTimer: number;
+      orbitShields: number;
+      orbitAngle: number;
+    },
+    highestTierOverride?: number,
+    isDownedFlag = false
+  ): void {
     const hero = p.hero;
     const wMeta = WEAPON_CATALOG[hero.weapon];
-    const highestTier = STATE.weapons.reduce((m, w) => Math.max(m, w.tier), 1);
-    const activeWepColor = TIER_STYLES[highestTier].color;
+    const highestTier =
+      highestTierOverride ?? STATE.weapons.reduce((m, w) => Math.max(m, w.tier), 1);
+    const activeWepColor = TIER_STYLES[highestTier]?.color || TIER_STYLES[1].color;
 
     ctx.save();
     ctx.translate(p.x, p.y);
-    const opScale = isMobileLandscape() ? 0.72 : 1.0;
+    const opScale = !COOP.active && isMobileLandscape() ? 0.72 : 1.0;
     if (opScale !== 1.0) {
       ctx.scale(opScale, opScale);
     }
 
-    if (p.invulnTimer > 0 && Math.floor(p.invulnTimer * 20) % 2 === 0) {
+    if (isDownedFlag) {
+      ctx.globalAlpha = 0.38;
+    } else if (p.invulnTimer > 0 && Math.floor(p.invulnTimer * 20) % 2 === 0) {
       ctx.globalAlpha = 0.55;
     }
 
@@ -3450,7 +4560,7 @@ export function initGame(): void {
       ctx.beginPath();
       ctx.ellipse(0, 17, pulseR, 13.5, 0, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.globalAlpha = 1;
+      ctx.globalAlpha = isDownedFlag ? 0.38 : 1;
     }
 
     if (hero.backGear === 'wings' || hero.backGear === 'seraphWings') {
@@ -3614,9 +4724,9 @@ export function initGame(): void {
 
     ctx.restore();
 
-    if (p.orbitShields > 0) {
-      const opScale = isMobileLandscape() ? 0.72 : 1.0;
-      const orbitR = isMobileLandscape() ? 42 : 60;
+    if (p.orbitShields > 0 && !isDownedFlag) {
+      const opScale = !COOP.active && isMobileLandscape() ? 0.72 : 1.0;
+      const orbitR = !COOP.active && isMobileLandscape() ? 42 : 60;
       for (let i = 0; i < p.orbitShields; i++) {
         const a = p.orbitAngle + (Math.PI * 2 * i) / p.orbitShields;
         const sx = p.x + Math.cos(a) * orbitR;
@@ -3638,8 +4748,66 @@ export function initGame(): void {
     }
   }
 
+  function drawRemotePartnerOperative(): void {
+    if (!COOP.active || !COOP.partner.connected) return;
+    const pt = COOP.partner;
+    const hero = OPERATIVES.find(h => h.id === pt.heroId) || OPERATIVES[0];
+
+    drawFullBody25DOperative(
+      {
+        x: pt.x,
+        y: pt.y,
+        hero,
+        facingAngle: pt.ang,
+        walkCycle: pt.walkCycle,
+        isMoving: pt.isMoving,
+        recoil: 0,
+        invulnTimer: pt.solving ? 1 : 0,
+        orbitShields: 0,
+        orbitAngle: pt.orbitAngle
+      },
+      pt.wTier || 1,
+      pt.downed
+    );
+
+    ctx.save();
+    ctx.translate(pt.x, pt.y);
+
+    if (pt.solving) {
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2.4;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.arc(0, 0, 32, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    ctx.font = '800 11px "Chakra Petch", sans-serif';
+    ctx.textAlign = 'center';
+    const tag = pt.downed ? `${pt.name} (DOWNED)` : pt.solving ? `${pt.name} (SOLVING OST)` : `${pt.name} (ALLY)`;
+    ctx.fillStyle = '#020617';
+    ctx.fillText(tag, 1, -36);
+    ctx.fillStyle = pt.downed ? '#fb7185' : pt.solving ? '#38bdf8' : '#22d3ee';
+    ctx.fillText(tag, 0, -37);
+
+    const bw = 46;
+    const pct = pt.downed ? 0 : Math.max(0, Math.min(1, pt.hp / Math.max(1, pt.maxHp)));
+    ctx.fillStyle = 'rgba(2, 6, 23, 0.85)';
+    ctx.fillRect(-bw / 2, -31, bw, 4.5);
+    ctx.fillStyle = '#22d3ee';
+    ctx.fillRect(-bw / 2, -31, bw * pct, 4.5);
+    ctx.restore();
+  }
+
   function render(): void {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#030806';
+    ctx.fillRect(0, 0, STATE.width, STATE.height);
+
+    const vp = getCoopViewport();
+    ctx.translate(vp.offsetX, vp.offsetY);
+    ctx.scale(vp.scale, vp.scale);
 
     if (STATE.cameraShake > 0) {
       const sx = (Math.random() - 0.5) * STATE.cameraShake;
@@ -3651,7 +4819,7 @@ export function initGame(): void {
 
     if (STATE.mode === 'TITLE') return;
 
-    const worldItemScale = isMobileLandscape() ? 0.82 : 1.0;
+    const worldItemScale = !COOP.active && isMobileLandscape() ? 0.82 : 1.0;
     for (const c of STATE.crates) {
       const scale = (1 + Math.sin(c.pulse) * 0.08) * worldItemScale;
       ctx.save();
@@ -3710,8 +4878,10 @@ export function initGame(): void {
       drawDistinctAlien(e);
     }
 
+    drawRemotePartnerOperative();
+
     if (STATE.player) {
-      drawFullBody25DOperative(STATE.player);
+      drawFullBody25DOperative(STATE.player, undefined, COOP.downed);
     }
 
     for (const proj of STATE.projectiles) {
@@ -3828,13 +4998,15 @@ export function initGame(): void {
   });
 
   canvas.addEventListener('mousemove', e => {
-    STATE.mouse.x = e.clientX;
-    STATE.mouse.y = e.clientY;
+    const pos = screenToArena(e.clientX, e.clientY);
+    STATE.mouse.x = pos.x;
+    STATE.mouse.y = pos.y;
   });
 
   canvas.addEventListener('mousedown', e => {
-    STATE.mouse.x = e.clientX;
-    STATE.mouse.y = e.clientY;
+    const pos = screenToArena(e.clientX, e.clientY);
+    STATE.mouse.x = pos.x;
+    STATE.mouse.y = pos.y;
     if (e.button === 2 && STATE.mode === 'PLAYING') {
       triggerDash();
     } else {
@@ -3905,6 +5077,10 @@ export function initGame(): void {
     if (STATE.stats.mathAttempted > 0) {
       syncRunToCloud(false);
     }
+    if (COOP.active) {
+      resetCoopRuntime();
+      void coopManager.leaveRoom();
+    }
     byId('pauseModal').classList.add('hidden');
     byId('topicModal').classList.add('hidden');
     byId('hudTop').classList.add('hidden');
@@ -3924,7 +5100,84 @@ export function initGame(): void {
     byId('btnSoundToggle').textContent = sfx.enabled ? '🔊' : '🔇';
   });
 
+  function launchCoopGame(snap: CoopStateSnapshot): void {
+    const r = snap.room;
+    if (!r || !snap.roomCode) return;
+
+    resetCoopRuntime();
+    COOP.active = true;
+    COOP.role = snap.role;
+    COOP.roomCode = snap.roomCode;
+
+    if (r.topicId && r.topicId !== selectedTopicId) setOstTopic(r.topicId, false);
+    if (r.intensity && r.intensity !== selectedIntensity) setWaveIntensity(r.intensity, false);
+
+    const isHost = snap.role === 'host';
+    const localHeroId = isHost ? selectedHeroId : selectedHeroId;
+    const hero = OPERATIVES.find(h => h.id === localHeroId) || OPERATIVES[0];
+    const safeHero = isHeroUnlocked(hero) ? hero : OPERATIVES[0];
+
+    COOP.partner.uid = isHost ? r.guestUid || '' : r.hostUid;
+    COOP.partner.name = isHost ? r.guestFirstName || 'Teammate' : r.hostFirstName || 'Host';
+    COOP.partner.heroId = isHost ? r.guestHeroId || 'nova' : r.hostHeroId || 'nova';
+    COOP.partner.x = isHost ? COOP_WORLD_W * 0.64 : COOP_WORLD_W * 0.36;
+    COOP.partner.y = COOP_WORLD_H * 0.5;
+    COOP.partner.targetX = COOP.partner.x;
+    COOP.partner.targetY = COOP.partner.y;
+    COOP.partner.connected = true;
+    COOP.partner.downed = false;
+
+    sfx.init();
+    pendingGuestRun = null;
+    if (latestCloudSnap.user) {
+      void firebaseSave.savePreferences(safeHero.id, selectedTopicId);
+    }
+
+    STATE.player = createPlayer(safeHero);
+    STATE.player.x = isHost ? COOP_WORLD_W * 0.36 : COOP_WORLD_W * 0.64;
+    STATE.player.y = COOP_WORLD_H * 0.5;
+    STATE.weapons = [];
+    STATE.enemies = [];
+    STATE.projectiles = [];
+    STATE.enemyProjectiles = [];
+    STATE.gems = [];
+    STATE.crates = [];
+    STATE.particles = [];
+    STATE.floatingTexts = [];
+    STATE.shockwaves = [];
+    STATE.stats = {
+      kills: 0,
+      mathAttempted: 0,
+      mathCorrect: 0,
+      syncedAttempted: 0,
+      syncedCorrect: 0,
+      syncedKills: 0,
+      unlockedThisRun: [],
+      runRecorded: false
+    };
+
+    byId('hudAvatar').innerHTML = buildOperativeSVG(safeHero);
+    addOrMergeWeapon(safeHero.weapon);
+
+    byId('titleScreen').classList.add('hidden');
+    byId('endModal').classList.add('hidden');
+    byId('hudTop').classList.remove('hidden');
+    byId('hudBottomControls').classList.remove('hidden');
+
+    if ('ontouchstart' in window || navigator.maxTouchPoints > 0) {
+      byId('mobileJoystickZone').classList.remove('hidden');
+    }
+
+    STATE.mode = 'PLAYING';
+    startWave(1);
+    if (!isHost) {
+      coopManager.sendGuestFrame(buildGuestSyncFrame(), true);
+    }
+    updateHUD();
+  }
+
   function launchGame(): void {
+    resetCoopRuntime();
     const hero = OPERATIVES.find(h => h.id === selectedHeroId) || OPERATIVES[0];
     if (!isHeroUnlocked(hero)) {
       sfx.play('wrong');
@@ -3973,6 +5226,10 @@ export function initGame(): void {
 
   byId('btnStartGame').addEventListener('click', launchGame);
   byId('btnRestartGame').addEventListener('click', () => {
+    if (COOP.active) {
+      resetCoopRuntime();
+      void coopManager.leaveRoom();
+    }
     byId('endModal').classList.add('hidden');
     byId('hudTop').classList.add('hidden');
     byId('hudBottomControls').classList.add('hidden');
@@ -3992,7 +5249,11 @@ export function initGame(): void {
     const dt = Math.min(0.05, (timestamp - lastTimestamp) / 1000);
     lastTimestamp = timestamp;
 
-    update(dt);
+    if (STATE.mode === 'PLAYING') {
+      update(dt);
+    } else if (COOP.active && (STATE.mode === 'MATH' || STATE.mode === 'UPGRADE' || STATE.mode === 'SHOP')) {
+      stepCoopBackgroundSimulation(dt);
+    }
     render();
     requestAnimationFrame(gameLoop);
   }
