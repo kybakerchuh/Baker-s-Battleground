@@ -50,9 +50,9 @@ export interface SyncEnemy {
   r: number;
   hp: number;
   mhp: number;
-  st: number;
-  ch: number;
-  hf: number;
+  st?: number;
+  ch?: number;
+  hf?: number;
   lp: number;
 }
 
@@ -111,6 +111,22 @@ export interface HostSyncFrame {
   gems?: SyncGem[];
   eProj?: SyncEnemyProj[];
   shots?: SyncShot[];
+}
+
+export interface HostPosFrame {
+  seq: number;
+  timer: number;
+  x: number;
+  y: number;
+  vx?: number;
+  vy?: number;
+  ang?: number;
+  hp: number;
+  maxHp: number;
+  dash?: boolean;
+  downed?: boolean;
+  solving?: boolean;
+  wTier?: number;
 }
 
 export interface GuestSyncFrame {
@@ -192,6 +208,7 @@ const ICE_SERVERS: RTCConfiguration = {
 
 type WebRtcWirePacket =
   | { kind: 'host'; data: HostSyncFrame }
+  | { kind: 'hostPos'; data: HostPosFrame }
   | { kind: 'guest'; data: GuestSyncFrame }
   | { kind: 'shots'; from: 'host' | 'guest'; shots: SyncShot[] }
   | { kind: 'ping'; t: number }
@@ -209,6 +226,7 @@ export class CoopRoomManager {
 
   private roomListeners = new Set<(snap: CoopStateSnapshot) => void>();
   private hostFrameListeners = new Set<(frame: HostSyncFrame) => void>();
+  private hostPosFrameListeners = new Set<(frame: HostPosFrame) => void>();
   private guestFrameListeners = new Set<(frame: GuestSyncFrame) => void>();
   private shotsListeners = new Set<(fromRole: 'host' | 'guest', shots: SyncShot[]) => void>();
 
@@ -228,9 +246,11 @@ export class CoopRoomManager {
   private appliedRemoteIceCount = 0;
   private localIceQueue: string[] = [];
   private iceFlushTimer: number | null = null;
+  private firstIceFlushed = false;
 
   private lastFirestoreSyncSentMs = 0;
   private lastWebRtcSentMs = 0;
+  private lastHostFullRtcSentMs = 0;
   private lastProcessedHostSeq = -1;
   private lastProcessedGuestSeq = -1;
   private firestoreWriteInFlight = false;
@@ -249,6 +269,13 @@ export class CoopRoomManager {
     this.hostFrameListeners.add(cb);
     return () => {
       this.hostFrameListeners.delete(cb);
+    };
+  }
+
+  public onHostPosFrame(cb: (frame: HostPosFrame) => void): () => void {
+    this.hostPosFrameListeners.add(cb);
+    return () => {
+      this.hostPosFrameListeners.delete(cb);
     };
   }
 
@@ -289,6 +316,15 @@ export class CoopRoomManager {
     if (typeof frame.seq === 'number' && frame.seq > this.lastProcessedHostSeq) {
       this.lastProcessedHostSeq = frame.seq;
       for (const cb of this.hostFrameListeners) {
+        cb(frame);
+      }
+    }
+  }
+
+  private emitHostPosFrame(frame: HostPosFrame): void {
+    if (typeof frame.seq === 'number' && frame.seq > this.lastProcessedHostSeq) {
+      this.lastProcessedHostSeq = frame.seq;
+      for (const cb of this.hostPosFrameListeners) {
         cb(frame);
       }
     }
@@ -380,10 +416,12 @@ export class CoopRoomManager {
     this.pendingRemoteIce = [];
     this.appliedRemoteIceCount = 0;
     this.localIceQueue = [];
+    this.firstIceFlushed = false;
     this.lastProcessedHostSeq = -1;
     this.lastProcessedGuestSeq = -1;
     this.lastFirestoreSyncSentMs = 0;
     this.lastWebRtcSentMs = 0;
+    this.lastHostFullRtcSentMs = 0;
     this.firestoreWriteInFlight = false;
     this.pendingForcedWrite = false;
     this.pendingShots = [];
@@ -686,7 +724,7 @@ export class CoopRoomManager {
 
     sendPing();
     if (this.pingTimer === null) {
-      this.pingTimer = window.setInterval(sendPing, 350);
+      this.pingTimer = window.setInterval(sendPing, 180);
     }
   }
 
@@ -736,7 +774,9 @@ export class CoopRoomManager {
           }
           return;
         }
-        if (msg.kind === 'host') {
+        if (msg.kind === 'hostPos') {
+          this.emitHostPosFrame(msg.data);
+        } else if (msg.kind === 'host') {
           this.emitHostFrame(msg.data);
         } else if (msg.kind === 'guest') {
           this.emitGuestFrame(msg.data);
@@ -768,16 +808,18 @@ export class CoopRoomManager {
     if (this.localIceQueue.length >= 25 || candStr.length > 580) return;
     this.localIceQueue.push(candStr);
     if (this.iceFlushTimer !== null) return;
+    const delayMs = this.firstIceFlushed ? 40 : 15;
     this.iceFlushTimer = window.setTimeout(() => {
       this.iceFlushTimer = null;
       if (this.state.roomCode !== roomCode) return;
+      this.firstIceFlushed = true;
       const batch = [...this.localIceQueue].slice(0, 25);
       const roomRef = doc(db, 'coopRooms', roomCode);
       void updateDoc(roomRef, {
         [field]: batch,
         updatedAt: serverTimestamp()
       }).catch(() => {});
-    }, 120);
+    }, delayMs);
   }
 
   private async startHostWebRtcOffer(roomCode: string): Promise<void> {
@@ -957,39 +999,52 @@ export class CoopRoomManager {
   }
 
   public sendHostFrame(
-    buildFrame: (shots: SyncShot[]) => HostSyncFrame,
-    forceFirestore = false
+    buildFrame: (shots: SyncShot[], compact?: boolean) => HostSyncFrame,
+    forceFirestore = false,
+    buildPosFrame?: () => HostPosFrame
   ): void {
     if (this.state.role !== 'host' || !this.state.roomCode) return;
     const roomCode = this.state.roomCode;
     const now = performance.now();
 
-    // If WebRTC is confirmed bi-directionally, flush shots instantly over reliable channel
+    // If WebRTC is confirmed bi-directionally, flush shots at 0ms over reliable channel
     const webrtcReady = this.webrtcPeerConfirmed && this.dcFast?.readyState === 'open';
     if (this.webrtcPeerConfirmed && this.dcReliable?.readyState === 'open') {
       this.flushReliableShots();
     }
 
-    if (webrtcReady && now - this.lastWebRtcSentMs >= 25) {
-      this.lastWebRtcSentMs = now;
-      const shotsForFast =
-        this.dcReliable?.readyState === 'open' ? [] : this.pendingShots.splice(0, 45);
-      const rtcFrame = buildFrame(shotsForFast);
-      try {
-        this.dcFast?.send(
-          JSON.stringify({ kind: 'host', data: rtcFrame } satisfies WebRtcWirePacket)
-        );
-      } catch {
-        if (shotsForFast.length > 0) {
-          this.pendingShots = [...shotsForFast, ...this.pendingShots].slice(-45);
+    if (webrtcReady) {
+      if (forceFirestore || now - this.lastHostFullRtcSentMs >= 45) {
+        this.lastHostFullRtcSentMs = now;
+        this.lastWebRtcSentMs = now;
+        const shotsForFast =
+          this.dcReliable?.readyState === 'open' ? [] : this.pendingShots.splice(0, 45);
+        const rtcFrame = buildFrame(shotsForFast, false);
+        try {
+          this.dcFast?.send(
+            JSON.stringify({ kind: 'host', data: rtcFrame } satisfies WebRtcWirePacket)
+          );
+        } catch {
+          if (shotsForFast.length > 0) {
+            this.pendingShots = [...shotsForFast, ...this.pendingShots].slice(-45);
+          }
+          this.handleWebRtcDisconnect();
         }
-        this.handleWebRtcDisconnect();
+      } else if (buildPosFrame && now - this.lastWebRtcSentMs >= 16) {
+        this.lastWebRtcSentMs = now;
+        try {
+          this.dcFast?.send(
+            JSON.stringify({ kind: 'hostPos', data: buildPosFrame() } satisfies WebRtcWirePacket)
+          );
+        } catch {
+          this.handleWebRtcDisconnect();
+        }
       }
     }
 
-    // Firestore sub-document channel (/coopRooms/{roomCode}/sync/host): zero contention with guest writes
+    // Firestore sub-document channel (/coopRooms/{roomCode}/sync/host): self-paced without dead idle gaps
     const hasShots = this.pendingShots.length > 0;
-    const fsMinInterval = this.webrtcPeerConfirmed ? 1500 : hasShots ? 85 : 105;
+    const fsMinInterval = this.webrtcPeerConfirmed ? 1500 : hasShots ? 25 : 42;
 
     if (forceFirestore && this.firestoreWriteInFlight) {
       this.pendingForcedWrite = true;
@@ -1008,7 +1063,7 @@ export class CoopRoomManager {
         this.webrtcPeerConfirmed && this.dcReliable?.readyState === 'open'
           ? []
           : this.pendingShots.splice(0, 45);
-      const fsFrame = buildFrame(shotsForFs);
+      const fsFrame = buildFrame(shotsForFs, true);
       const syncRef = doc(db, 'coopRooms', roomCode, 'sync', 'host');
 
       void setDoc(syncRef, {
@@ -1026,7 +1081,7 @@ export class CoopRoomManager {
         .finally(() => {
           this.firestoreWriteInFlight = false;
           if (this.pendingForcedWrite && this.state.roomCode === roomCode) {
-            this.sendHostFrame(buildFrame, true);
+            this.sendHostFrame(buildFrame, true, buildPosFrame);
           }
         });
     }
@@ -1040,13 +1095,13 @@ export class CoopRoomManager {
     const roomCode = this.state.roomCode;
     const now = performance.now();
 
-    // If WebRTC is confirmed bi-directionally, flush shots instantly over reliable channel
+    // If WebRTC is confirmed bi-directionally, flush shots at 0ms over reliable channel
     const webrtcReady = this.webrtcPeerConfirmed && this.dcFast?.readyState === 'open';
     if (this.webrtcPeerConfirmed && this.dcReliable?.readyState === 'open') {
       this.flushReliableShots();
     }
 
-    if (webrtcReady && now - this.lastWebRtcSentMs >= 25) {
+    if (webrtcReady && (forceFirestore || now - this.lastWebRtcSentMs >= 16)) {
       this.lastWebRtcSentMs = now;
       const shotsForFast =
         this.dcReliable?.readyState === 'open' ? [] : this.pendingShots.splice(0, 45);
@@ -1063,9 +1118,9 @@ export class CoopRoomManager {
       }
     }
 
-    // Firestore sub-document channel (/coopRooms/{roomCode}/sync/guest): fast & contention-free!
+    // Firestore sub-document channel (/coopRooms/{roomCode}/sync/guest): self-paced without dead idle gaps
     const hasShots = this.pendingShots.length > 0;
-    const fsMinInterval = this.webrtcPeerConfirmed ? 1500 : hasShots ? 55 : 75;
+    const fsMinInterval = this.webrtcPeerConfirmed ? 1500 : hasShots ? 0 : 28;
 
     if (forceFirestore && this.firestoreWriteInFlight) {
       this.pendingForcedWrite = true;

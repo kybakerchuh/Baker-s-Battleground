@@ -10,7 +10,9 @@ import { CloudSaveSnapshot, LeaderboardEntry, extractFirstName, firebaseSave } f
 import {
   CoopStateSnapshot,
   GuestSyncFrame,
+  HostPosFrame,
   HostSyncFrame,
+  SyncEnemy,
   SyncShot,
   coopManager
 } from './coopManager';
@@ -22,6 +24,7 @@ export function initGame(): void {
   class SoundFX {
     ctx: AudioContext | null = null;
     enabled = true;
+    private lastPlayMs: Record<string, number> = {};
 
     init(): void {
       if (!this.ctx) {
@@ -37,6 +40,14 @@ export function initGame(): void {
 
     play(type: string): void {
       if (!this.enabled) return;
+      const minGap =
+        type === 'hit' ? 28 : type === 'xp' ? 32 : type === 'shoot' ? 35 : type === 'kill' ? 35 : 0;
+      if (minGap > 0) {
+        const nowMs = performance.now();
+        const prevMs = this.lastPlayMs[type] || 0;
+        if (nowMs - prevMs < minGap) return;
+        this.lastPlayMs[type] = nowMs;
+      }
       this.init();
       if (!this.ctx) return;
       const now = this.ctx.currentTime;
@@ -1975,21 +1986,60 @@ export function initGame(): void {
     const localAlive = !!(p && !COOP.downed);
     const partnerAlive = COOP.active && COOP.partner.connected && !COOP.partner.downed;
     if (localAlive && partnerAlive && p) {
-      const dLocal = Math.hypot(p.x - fromX, p.y - fromY);
-      const dPartner = Math.hypot(COOP.partner.x - fromX, COOP.partner.y - fromY);
-      return dPartner < dLocal ? { x: COOP.partner.x, y: COOP.partner.y } : { x: p.x, y: p.y };
+      const lx = p.x - fromX;
+      const ly = p.y - fromY;
+      const px = COOP.partner.x - fromX;
+      const py = COOP.partner.y - fromY;
+      return px * px + py * py < lx * lx + ly * ly
+        ? { x: COOP.partner.x, y: COOP.partner.y }
+        : { x: p.x, y: p.y };
     }
     if (localAlive && p) return { x: p.x, y: p.y };
     if (partnerAlive) return { x: COOP.partner.x, y: COOP.partner.y };
     return p ? { x: p.x, y: p.y } : null;
   }
 
-  function buildHostSyncFrame(shots: SyncShot[] = []): HostSyncFrame {
+  function buildHostPosFrame(): HostPosFrame {
+    const p = STATE.player!;
+    const primaryW = STATE.weapons[0] || { id: p.hero.weapon, tier: 1 };
+    const isActiveMove = STATE.mode === 'PLAYING' && !COOP.downed;
+    return {
+      seq: ++COOP.seq,
+      timer: Math.max(0, Number(STATE.waveTimer.toFixed(1))),
+      x: Math.round(p.x),
+      y: Math.round(p.y),
+      vx: isActiveMove ? Math.round(p.vx || 0) : 0,
+      vy: isActiveMove ? Math.round(p.vy || 0) : 0,
+      ang: Number(p.facingAngle.toFixed(2)),
+      hp: Math.max(0, Math.round(p.hp)),
+      maxHp: Math.max(1, Math.round(p.maxHp)),
+      dash: p.dashActiveTimer > 0,
+      downed: COOP.downed,
+      solving: STATE.mode === 'MATH' || STATE.mode === 'UPGRADE' || STATE.mode === 'SHOP',
+      wTier: primaryW.tier
+    };
+  }
+
+  function buildHostSyncFrame(shots: SyncShot[] = [], compact = false): HostSyncFrame {
     const p = STATE.player!;
     const primaryW = STATE.weapons[0] || { id: p.hero.weapon, tier: 1 };
     const tokar = STATE.enemies.find(e => e.bossLabel === 'TOKAR');
     const baker = STATE.enemies.find(e => e.bossLabel === 'BAKER');
     const isActiveMove = STATE.mode === 'PLAYING' && !COOP.downed;
+
+    const enemyLimit = compact ? 55 : 75;
+    let enemySlice = STATE.enemies;
+    if (enemySlice.length > enemyLimit) {
+      const bosses = enemySlice.filter(e => e.isBoss);
+      const nonBosses = enemySlice
+        .filter(e => !e.isBoss)
+        .sort((a, b) => {
+          const da = (a.x - p.x) * (a.x - p.x) + (a.y - p.y) * (a.y - p.y);
+          const dbDist = (b.x - p.x) * (b.x - p.x) + (b.y - p.y) * (b.y - p.y);
+          return da - dbDist;
+        });
+      enemySlice = [...bosses, ...nonBosses.slice(0, Math.max(0, enemyLimit - bosses.length))];
+    }
 
     const frame: HostSyncFrame = {
       seq: ++COOP.seq,
@@ -2012,42 +2062,27 @@ export function initGame(): void {
       dash: p.dashActiveTimer > 0,
       downed: COOP.downed,
       teamPulse: COOP.teamPulseOut,
-      enemies: STATE.enemies.slice(0, 75).map(e => {
-        const mapped: {
-          id?: number;
-          lv: number;
-          ar: string;
-          b?: number;
-          bl?: string;
-          x: number;
-          y: number;
-          vx?: number;
-          vy?: number;
-          r: number;
-          hp: number;
-          mhp: number;
-          st: number;
-          ch: number;
-          hf: number;
-          lp: number;
-        } = {
+      enemies: enemySlice.map(e => {
+        const mapped: SyncEnemy = {
           id: e.id,
           lv: e.alienLevel,
           ar: e.archetype,
-          b: e.isBoss ? 1 : 0,
           x: Math.round(e.x),
           y: Math.round(e.y),
-          vx: Math.round(e.vx || 0),
-          vy: Math.round(e.vy || 0),
           r: Math.round(e.radius),
           hp: Math.max(0, Math.round(e.hp)),
           mhp: Math.max(1, Math.round(e.maxHp)),
-          st: Number(Math.max(0, e.stunTimer).toFixed(1)),
-          ch: Number(Math.max(0, e.chillTimer).toFixed(1)),
-          hf: e.hitFlash > 0 ? 1 : 0,
           lp: Number((e.legPhase % (Math.PI * 2)).toFixed(2))
         };
+        if (e.isBoss) mapped.b = 1;
         if (e.bossLabel) mapped.bl = e.bossLabel;
+        const evx = Math.round(e.vx || 0);
+        const evy = Math.round(e.vy || 0);
+        if (evx !== 0) mapped.vx = evx;
+        if (evy !== 0) mapped.vy = evy;
+        if (e.stunTimer > 0) mapped.st = Number(e.stunTimer.toFixed(1));
+        if (e.chillTimer > 0) mapped.ch = Number(e.chillTimer.toFixed(1));
+        if (e.hitFlash > 0) mapped.hf = 1;
         return mapped;
       }),
       crates: STATE.crates.slice(0, 10).map(c => ({
@@ -2055,14 +2090,14 @@ export function initGame(): void {
         y: Math.round(c.y),
         pu: Number((c.pulse % (Math.PI * 2)).toFixed(2))
       })),
-      gems: STATE.gems.slice(0, 55).map(g => ({
+      gems: STATE.gems.slice(0, compact ? 35 : 55).map(g => ({
         x: Math.round(g.x),
         y: Math.round(g.y),
         xp: Math.round(g.xp),
         g: Math.round(g.gold),
         b: g.isBoss ? 1 : 0
       })),
-      eProj: STATE.enemyProjectiles.slice(0, 45).map(ep => ({
+      eProj: STATE.enemyProjectiles.slice(0, compact ? 32 : 45).map(ep => ({
         x: Math.round(ep.x),
         y: Math.round(ep.y),
         vx: Math.round(ep.vx),
@@ -2110,6 +2145,33 @@ export function initGame(): void {
       ultPulse: COOP.ultPulseOut,
       shots
     };
+  }
+
+  function handleIncomingHostPosFrame(frame: HostPosFrame): void {
+    if (!COOP.active || COOP.role !== 'guest') return;
+
+    const firstPacket = !COOP.partner.connected;
+    COOP.partner.connected = true;
+    COOP.partner.lastPacketMs = performance.now();
+    if (firstPacket) {
+      COOP.partner.x = frame.x;
+      COOP.partner.y = frame.y;
+    }
+    COOP.partner.targetX = frame.x;
+    COOP.partner.targetY = frame.y;
+    COOP.partner.vx = frame.vx ?? 0;
+    COOP.partner.vy = frame.vy ?? 0;
+    if (typeof frame.ang === 'number') {
+      COOP.partner.targetAng = frame.ang;
+      if (firstPacket) COOP.partner.ang = frame.ang;
+    }
+    COOP.partner.hp = frame.hp;
+    COOP.partner.maxHp = frame.maxHp;
+    if (frame.wTier) COOP.partner.wTier = frame.wTier;
+    COOP.partner.solving = !!frame.solving;
+    COOP.partner.dash = !!frame.dash;
+    COOP.partner.downed = !!frame.downed;
+    STATE.waveTimer = frame.timer;
   }
 
   function handleIncomingHostFrame(frame: HostSyncFrame): void {
@@ -2185,23 +2247,24 @@ export function initGame(): void {
       STATE.enemies = frame.enemies.map(se => {
         const prev = typeof se.id === 'number' ? existingById.get(se.id) : undefined;
         if (prev) {
-          const drift = Math.hypot(se.x - prev.x, se.y - prev.y);
+          const dx = se.x - prev.x;
+          const dy = se.y - prev.y;
           prev.targetX = se.x;
           prev.targetY = se.y;
           prev.vx = se.vx ?? 0;
           prev.vy = se.vy ?? 0;
-          if (drift > 140) {
+          if (dx * dx + dy * dy > 19600) {
             prev.x = se.x;
             prev.y = se.y;
           } else {
-            prev.x += (se.x - prev.x) * 0.4;
-            prev.y += (se.y - prev.y) * 0.4;
+            prev.x += dx * 0.45;
+            prev.y += dy * 0.45;
           }
           prev.hp = se.hp;
           prev.maxHp = se.mhp;
           prev.stunTimer = se.st || 0;
           prev.chillTimer = se.ch || 0;
-          if (se.hf > 0) prev.hitFlash = 0.08;
+          if ((se.hf || 0) > 0) prev.hitFlash = 0.08;
           return prev;
         }
         const spec = ALIEN_SPECIES[se.lv] || ALIEN_SPECIES[1];
@@ -2229,7 +2292,7 @@ export function initGame(): void {
           color2: se.bl === 'TOKAR' ? '#4c0519' : se.bl === 'BAKER' ? '#022c22' : spec.c2,
           glow: se.b === 1 ? '#fbbf24' : spec.glow,
           legPhase: se.lp || 0,
-          hitFlash: se.hf > 0 ? 0.08 : 0,
+          hitFlash: (se.hf || 0) > 0 ? 0.08 : 0,
           stunTimer: se.st || 0,
           chillTimer: se.ch || 0,
           shootTimer: 99,
@@ -2337,7 +2400,10 @@ export function initGame(): void {
         alpha: 1.0
       });
       for (const e of STATE.enemies) {
-        if (!e.dead && Math.hypot(e.x - COOP.partner.x, e.y - COOP.partner.y) <= 340) {
+        if (e.dead) continue;
+        const dx = e.x - COOP.partner.x;
+        const dy = e.y - COOP.partner.y;
+        if (dx * dx + dy * dy <= 340 * 340) {
           e.stunTimer = Math.max(e.stunTimer, 2.5);
           e.chillTimer = Math.max(e.chillTimer, 3.0);
         }
@@ -2358,6 +2424,7 @@ export function initGame(): void {
   }
 
   coopManager.onHostFrame(handleIncomingHostFrame);
+  coopManager.onHostPosFrame(handleIncomingHostPosFrame);
   coopManager.onGuestFrame(handleIncomingGuestFrame);
   coopManager.onShotsReceived((fromRole, shots) => {
     if (!COOP.active || COOP.role === 'none' || fromRole === COOP.role || shots.length === 0) return;
@@ -2986,7 +3053,7 @@ export function initGame(): void {
         });
       }
 
-      const burstCount = enemy.isBoss ? 36 : 6 + enemy.alienLevel;
+      const burstCount = Math.min(enemy.isBoss ? 24 : 5 + Math.min(6, enemy.alienLevel), 160 - STATE.particles.length);
       for (let i = 0; i < burstCount; i++) {
         const a = Math.random() * Math.PI * 2;
         const spd = 65 + Math.random() * 210;
@@ -3006,6 +3073,9 @@ export function initGame(): void {
   }
 
   function spawnFloatingText(x: number, y: number, text: string, color = '#ffffff', size = 14): void {
+    if (STATE.floatingTexts.length >= 40) {
+      STATE.floatingTexts.shift();
+    }
     STATE.floatingTexts.push({ x, y, text, color, size, life: 0.85, maxLife: 0.85 });
   }
 
@@ -3545,99 +3615,284 @@ export function initGame(): void {
     }
   }
 
+  const HUD_STATE = {
+    heroName: '',
+    levelBadge: '',
+    hpPctStr: '',
+    hpText: '',
+    xpPctStr: '',
+    livesKey: '',
+    waveStr: '',
+    intensityTag: '',
+    timerStr: '',
+    breachStr: '',
+    accStr: '',
+    goldStr: '',
+    dashKey: '',
+    ultPctStr: '',
+    ultText: '',
+    statChipsKey: '',
+    partnerVisible: false,
+    roomTag: '',
+    partnerName: '',
+    partnerHpPctStr: '',
+    partnerHpText: '',
+    tokarPctStr: '',
+    tokarText: '',
+    bakerPctStr: '',
+    bakerText: ''
+  };
+
+  let hudRefs: {
+    heroName: HTMLElement;
+    levelBadge: HTMLElement;
+    hpBar: HTMLElement;
+    hpText: HTMLElement;
+    xpBar: HTMLElement;
+    livesPips: HTMLElement;
+    wave: HTMLElement;
+    intensityTag: HTMLElement;
+    timer: HTMLElement;
+    nextBreach: HTMLElement;
+    accuracy: HTMLElement;
+    gold: HTMLElement;
+    dashPips: HTMLElement;
+    ultOverlay: HTMLElement;
+    ultStatusText: HTMLElement;
+    statChips: HTMLElement;
+    partnerCard: HTMLElement;
+    roomTag: HTMLElement;
+    partnerName: HTMLElement;
+    partnerHpBar: HTMLElement;
+    partnerHpText: HTMLElement;
+    tokarBar: HTMLElement;
+    tokarText: HTMLElement;
+    bakerBar: HTMLElement;
+    bakerText: HTMLElement;
+  } | null = null;
+
+  function getHudRefs() {
+    if (!hudRefs) {
+      hudRefs = {
+        heroName: byId('hudHeroName'),
+        levelBadge: byId('hudLevelBadge'),
+        hpBar: byId('hudHpBar'),
+        hpText: byId('hudHpText'),
+        xpBar: byId('hudXpBar'),
+        livesPips: byId('hudLivesPips'),
+        wave: byId('hudWave'),
+        intensityTag: byId('hudIntensityTag'),
+        timer: byId('hudTimer'),
+        nextBreach: byId('hudNextBreach'),
+        accuracy: byId('hudAccuracy'),
+        gold: byId('hudGold'),
+        dashPips: byId('hudDashPips'),
+        ultOverlay: byId('ultCooldownOverlay'),
+        ultStatusText: byId('ultStatusText'),
+        statChips: byId('hudStatChips'),
+        partnerCard: byId('hudCoopPartnerCard'),
+        roomTag: byId('hudCoopRoomTag'),
+        partnerName: byId('hudPartnerName'),
+        partnerHpBar: byId('hudPartnerHpBar'),
+        partnerHpText: byId('hudPartnerHpText'),
+        tokarBar: byId('bossTokarHpBar'),
+        tokarText: byId('bossTokarHpText'),
+        bakerBar: byId('bossBakerHpBar'),
+        bakerText: byId('bossBakerHpText')
+      };
+    }
+    return hudRefs;
+  }
+
   function updateHUD(): void {
     const p = STATE.player;
     if (!p) return;
-    byId('hudHeroName').textContent = p.hero.name;
-    byId('hudLevelBadge').textContent = `LVL ${p.level}`;
-    byId('hudHpBar').style.width = `${Math.max(0, (p.hp / p.maxHp) * 100)}%`;
-    byId('hudHpText').textContent = COOP.downed ? 'DOWNED' : `${Math.ceil(p.hp)} / ${p.maxHp}`;
-    byId('hudXpBar').style.width = `${Math.min(100, (p.xp / p.xpToNext) * 100)}%`;
+    const h = getHudRefs();
 
-    const livesEl = byId('hudLivesPips');
-    livesEl.innerHTML = '';
-    const livesRemaining = Math.max(0, p.maxDeaths - p.deaths);
-    for (let i = 0; i < p.maxDeaths; i++) {
-      const heart = document.createElement('span');
-      heart.className = `w-2 h-2.5 rounded-sm ${i < livesRemaining ? 'bg-emerald-400' : 'bg-rose-950 border border-rose-700/60'}`;
-      livesEl.appendChild(heart);
+    if (HUD_STATE.heroName !== p.hero.name) {
+      HUD_STATE.heroName = p.hero.name;
+      h.heroName.textContent = p.hero.name;
+    }
+    const levelStr = `LVL ${p.level}`;
+    if (HUD_STATE.levelBadge !== levelStr) {
+      HUD_STATE.levelBadge = levelStr;
+      h.levelBadge.textContent = levelStr;
     }
 
-    byId('hudWave').innerHTML = `${STATE.wave} <span class="text-xs text-emerald-400">/ ${STATE.maxWaves}</span>`;
-    byId('hudIntensityTag').textContent = `• ${getIntensityCfg().short}`;
+    const hpPctStr = `${Math.max(0, Math.round((p.hp / p.maxHp) * 1000) / 10)}%`;
+    if (HUD_STATE.hpPctStr !== hpPctStr) {
+      HUD_STATE.hpPctStr = hpPctStr;
+      h.hpBar.style.width = hpPctStr;
+    }
+    const hpText = COOP.downed ? 'DOWNED' : `${Math.ceil(p.hp)} / ${p.maxHp}`;
+    if (HUD_STATE.hpText !== hpText) {
+      HUD_STATE.hpText = hpText;
+      h.hpText.textContent = hpText;
+    }
+
+    const xpPctStr = `${Math.min(100, Math.round((p.xp / p.xpToNext) * 1000) / 10)}%`;
+    if (HUD_STATE.xpPctStr !== xpPctStr) {
+      HUD_STATE.xpPctStr = xpPctStr;
+      h.xpBar.style.width = xpPctStr;
+    }
+
+    const livesRemaining = Math.max(0, p.maxDeaths - p.deaths);
+    const livesKey = `${livesRemaining}/${p.maxDeaths}`;
+    if (HUD_STATE.livesKey !== livesKey) {
+      HUD_STATE.livesKey = livesKey;
+      h.livesPips.innerHTML = '';
+      for (let i = 0; i < p.maxDeaths; i++) {
+        const heart = document.createElement('span');
+        heart.className = `w-2 h-2.5 rounded-sm ${i < livesRemaining ? 'bg-emerald-400' : 'bg-rose-950 border border-rose-700/60'}`;
+        h.livesPips.appendChild(heart);
+      }
+    }
+
+    const waveStr = `${STATE.wave}/${STATE.maxWaves}`;
+    if (HUD_STATE.waveStr !== waveStr) {
+      HUD_STATE.waveStr = waveStr;
+      h.wave.innerHTML = `${STATE.wave} <span class="text-xs text-emerald-400">/ ${STATE.maxWaves}</span>`;
+    }
+
+    const intensityTag = `• ${getIntensityCfg().short}`;
+    if (HUD_STATE.intensityTag !== intensityTag) {
+      HUD_STATE.intensityTag = intensityTag;
+      h.intensityTag.textContent = intensityTag;
+    }
+
     const mins = Math.floor(Math.max(0, STATE.waveTimer) / 60);
     const secs = Math.floor(Math.max(0, STATE.waveTimer) % 60);
-    byId('hudTimer').textContent = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    const timerStr = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    if (HUD_STATE.timerStr !== timerStr) {
+      HUD_STATE.timerStr = timerStr;
+      h.timer.textContent = timerStr;
+    }
 
     const nextB = STATE.breachTriggers.find(t => t < STATE.waveTimer && !STATE.triggeredBreaches.has(t));
+    let breachStr = '00:00';
     if (nextB !== undefined) {
       const bm = Math.floor(nextB / 60);
       const bs = nextB % 60;
-      byId('hudNextBreach').textContent = `${String(bm).padStart(2, '0')}:${String(bs).padStart(2, '0')}`;
-    } else {
-      byId('hudNextBreach').textContent = '00:00';
+      breachStr = `${String(bm).padStart(2, '0')}:${String(bs).padStart(2, '0')}`;
+    }
+    if (HUD_STATE.breachStr !== breachStr) {
+      HUD_STATE.breachStr = breachStr;
+      h.nextBreach.textContent = breachStr;
     }
 
     const acc =
       STATE.stats.mathAttempted === 0
         ? 100
         : Math.round((STATE.stats.mathCorrect / STATE.stats.mathAttempted) * 100);
-    byId('hudAccuracy').textContent = `${acc}%`;
-    byId('hudGold').textContent = `${p.gold}`;
-
-    const pips = byId('hudDashPips');
-    pips.innerHTML = '';
-    for (let i = 0; i < p.maxDashes; i++) {
-      const pip = document.createElement('span');
-      pip.className = `w-3.5 h-2 rounded-sm transition ${
-        i < p.dashCharges ? 'bg-cyan-400 shadow-sm shadow-cyan-300' : 'bg-slate-800 border border-cyan-900'
-      }`;
-      pips.appendChild(pip);
+    const accStr = `${acc}%`;
+    if (HUD_STATE.accStr !== accStr) {
+      HUD_STATE.accStr = accStr;
+      h.accuracy.textContent = accStr;
     }
 
-    byId('ultCooldownOverlay').style.height = `${p.ultCharge}%`;
-    byId('ultStatusText').textContent = p.ultCharge >= 100 ? 'READY [E]' : `${Math.floor(p.ultCharge)}%`;
+    const goldStr = `${p.gold}`;
+    if (HUD_STATE.goldStr !== goldStr) {
+      HUD_STATE.goldStr = goldStr;
+      h.gold.textContent = goldStr;
+    }
 
-    const chips = byId('hudStatChips');
-    chips.innerHTML = `
-      <span>DMG ${Math.round(p.damageMult * 100)}%</span>
+    const dashKey = `${p.dashCharges}/${p.maxDashes}`;
+    if (HUD_STATE.dashKey !== dashKey) {
+      HUD_STATE.dashKey = dashKey;
+      h.dashPips.innerHTML = '';
+      for (let i = 0; i < p.maxDashes; i++) {
+        const pip = document.createElement('span');
+        pip.className = `w-3.5 h-2 rounded-sm transition ${
+          i < p.dashCharges ? 'bg-cyan-400 shadow-sm shadow-cyan-300' : 'bg-slate-800 border border-cyan-900'
+        }`;
+        h.dashPips.appendChild(pip);
+      }
+    }
+
+    const ultFloor = Math.floor(p.ultCharge);
+    const ultPctStr = `${ultFloor}%`;
+    if (HUD_STATE.ultPctStr !== ultPctStr) {
+      HUD_STATE.ultPctStr = ultPctStr;
+      h.ultOverlay.style.height = ultPctStr;
+    }
+    const ultText = p.ultCharge >= 100 ? 'READY [E]' : ultPctStr;
+    if (HUD_STATE.ultText !== ultText) {
+      HUD_STATE.ultText = ultText;
+      h.ultStatusText.textContent = ultText;
+    }
+
+    const dmgPct = Math.round(p.damageMult * 100);
+    const spdPct = Math.round(p.speedMult * 100);
+    const ratePct = Math.round(p.fireRateMult * 100);
+    const integrityPct = Math.max(0, 100 - p.deaths * 20);
+    const statChipsKey = `${dmgPct}|${spdPct}|${ratePct}|${integrityPct}`;
+    if (HUD_STATE.statChipsKey !== statChipsKey) {
+      HUD_STATE.statChipsKey = statChipsKey;
+      h.statChips.innerHTML = `
+      <span>DMG ${dmgPct}%</span>
       <span class="text-emerald-600">|</span>
-      <span>SPD ${Math.round(p.speedMult * 100)}%</span>
+      <span>SPD ${spdPct}%</span>
       <span class="text-emerald-600">|</span>
-      <span>RATE ${Math.round(p.fireRateMult * 100)}%</span>
+      <span>RATE ${ratePct}%</span>
       <span class="text-emerald-600">|</span>
-      <span>INTEGRITY ${Math.max(0, 100 - p.deaths * 20)}%</span>
+      <span>INTEGRITY ${integrityPct}%</span>
     `;
+    }
 
-    const partnerCard = byId('hudCoopPartnerCard');
+    if (COOP.active !== HUD_STATE.partnerVisible) {
+      HUD_STATE.partnerVisible = COOP.active;
+      if (COOP.active) h.partnerCard.classList.remove('hidden');
+      else h.partnerCard.classList.add('hidden');
+    }
+
     if (COOP.active) {
-      partnerCard.classList.remove('hidden');
-      byId('hudCoopRoomTag').textContent = `RM ${COOP.roomCode || ''}`;
-      byId('hudPartnerName').textContent = COOP.partner.name;
+      const roomTag = `RM ${COOP.roomCode || ''}`;
+      if (HUD_STATE.roomTag !== roomTag) {
+        HUD_STATE.roomTag = roomTag;
+        h.roomTag.textContent = roomTag;
+      }
+      if (HUD_STATE.partnerName !== COOP.partner.name) {
+        HUD_STATE.partnerName = COOP.partner.name;
+        h.partnerName.textContent = COOP.partner.name;
+      }
       const phpPct = COOP.partner.downed
         ? 0
-        : Math.max(0, Math.min(100, (COOP.partner.hp / Math.max(1, COOP.partner.maxHp)) * 100));
-      byId('hudPartnerHpBar').style.width = `${phpPct}%`;
-      byId('hudPartnerHpText').textContent = !COOP.partner.connected
+        : Math.max(0, Math.min(100, Math.round((COOP.partner.hp / Math.max(1, COOP.partner.maxHp)) * 100)));
+      const phpPctStr = `${phpPct}%`;
+      if (HUD_STATE.partnerHpPctStr !== phpPctStr) {
+        HUD_STATE.partnerHpPctStr = phpPctStr;
+        h.partnerHpBar.style.width = phpPctStr;
+      }
+      const partnerHpText = !COOP.partner.connected
         ? 'LEFT'
         : COOP.partner.downed
           ? 'DOWNED'
           : COOP.partner.solving
             ? 'OST...'
             : `${Math.ceil(COOP.partner.hp)}/${COOP.partner.maxHp}`;
-    } else {
-      partnerCard.classList.add('hidden');
+      if (HUD_STATE.partnerHpText !== partnerHpText) {
+        HUD_STATE.partnerHpText = partnerHpText;
+        h.partnerHpText.textContent = partnerHpText;
+      }
     }
 
     if (STATE.wave === 10) {
       const tokar = STATE.enemies.find(e => e.bossLabel === 'TOKAR');
       const baker = STATE.enemies.find(e => e.bossLabel === 'BAKER');
-      const tPct = tokar ? Math.max(0, (tokar.hp / tokar.maxHp) * 100) : 0;
-      const bPct = baker ? Math.max(0, (baker.hp / baker.maxHp) * 100) : 0;
-      byId('bossTokarHpBar').style.width = `${tPct}%`;
-      byId('bossTokarHpText').textContent = `${Math.ceil(tPct)}%`;
-      byId('bossBakerHpBar').style.width = `${bPct}%`;
-      byId('bossBakerHpText').textContent = `${Math.ceil(bPct)}%`;
+      const tPct = tokar ? Math.max(0, Math.ceil((tokar.hp / tokar.maxHp) * 100)) : 0;
+      const bPct = baker ? Math.max(0, Math.ceil((baker.hp / baker.maxHp) * 100)) : 0;
+      const tStr = `${tPct}%`;
+      const bStr = `${bPct}%`;
+      if (HUD_STATE.tokarPctStr !== tStr) {
+        HUD_STATE.tokarPctStr = tStr;
+        h.tokarBar.style.width = tStr;
+        h.tokarText.textContent = tStr;
+      }
+      if (HUD_STATE.bakerPctStr !== bStr) {
+        HUD_STATE.bakerPctStr = bStr;
+        h.bakerBar.style.width = bStr;
+        h.bakerText.textContent = bStr;
+      }
     }
   }
 
@@ -3752,14 +4007,14 @@ export function initGame(): void {
       const prevX = COOP.partner.x;
       const prevY = COOP.partner.y;
       const nowMs = performance.now();
-      if (nowMs - COOP.partner.lastPacketMs < 240 && !COOP.partner.downed && !COOP.partner.solving) {
+      if (nowMs - COOP.partner.lastPacketMs < 180 && !COOP.partner.downed && !COOP.partner.solving) {
         const curW = arenaW();
         const curH = arenaH();
         COOP.partner.targetX = Math.max(28, Math.min(curW - 28, COOP.partner.targetX + COOP.partner.vx * dt));
         COOP.partner.targetY = Math.max(84, Math.min(curH - 28, COOP.partner.targetY + COOP.partner.vy * dt));
       }
 
-      const posBlend = 1 - Math.exp(-24 * dt);
+      const posBlend = 1 - Math.exp(-30 * dt);
       COOP.partner.x += (COOP.partner.targetX - COOP.partner.x) * posBlend;
       COOP.partner.y += (COOP.partner.targetY - COOP.partner.y) * posBlend;
 
@@ -3767,10 +4022,10 @@ export function initGame(): void {
         Math.sin(COOP.partner.targetAng - COOP.partner.ang),
         Math.cos(COOP.partner.targetAng - COOP.partner.ang)
       );
-      COOP.partner.ang += angDiff * (1 - Math.exp(-22 * dt));
+      COOP.partner.ang += angDiff * (1 - Math.exp(-28 * dt));
       COOP.partner.recoil = Math.max(0, COOP.partner.recoil - dt * 26);
 
-      if (COOP.partner.dash) {
+      if (COOP.partner.dash && STATE.particles.length < 160) {
         STATE.particles.push({
           x: COOP.partner.x,
           y: COOP.partner.y,
@@ -3783,9 +4038,12 @@ export function initGame(): void {
         });
       }
 
-      const moved = Math.hypot(COOP.partner.x - prevX, COOP.partner.y - prevY);
-      const hasVel = Math.hypot(COOP.partner.vx, COOP.partner.vy) > 12;
-      COOP.partner.isMoving = !COOP.partner.downed && (hasVel || moved > 0.35);
+      const movedSq =
+        (COOP.partner.x - prevX) * (COOP.partner.x - prevX) +
+        (COOP.partner.y - prevY) * (COOP.partner.y - prevY);
+      const hasVel =
+        COOP.partner.vx * COOP.partner.vx + COOP.partner.vy * COOP.partner.vy > 144;
+      COOP.partner.isMoving = !COOP.partner.downed && (hasVel || movedSq > 0.12);
       if (COOP.partner.isMoving) {
         COOP.partner.walkCycle += dt * 14;
       }
@@ -3822,7 +4080,10 @@ export function initGame(): void {
           proj.y += proj.vy * dt;
           for (const e of STATE.enemies) {
             if (e.dead || (proj.hitSet && proj.hitSet.has(e))) continue;
-            if (Math.hypot(e.x - proj.x, e.y - proj.y) <= e.radius + proj.radius) {
+            const dx = e.x - proj.x;
+            const dy = e.y - proj.y;
+            const rSum = e.radius + proj.radius;
+            if (dx * dx + dy * dy <= rSum * rSum) {
               if (proj.hitSet) proj.hitSet.add(e);
               damageEnemy(e, proj.dmg, proj.crit);
               if (proj.chill) e.chillTimer = 2.6;
@@ -3862,18 +4123,30 @@ export function initGame(): void {
 
         for (let i = STATE.gems.length - 1; i >= 0; i--) {
           const g = STATE.gems[i];
-          if (COOP.partner.connected && !COOP.partner.downed && Math.hypot(COOP.partner.x - g.x, COOP.partner.y - g.y) < 44) {
-            STATE.gems.splice(i, 1);
+          if (COOP.partner.connected && !COOP.partner.downed) {
+            const dx = COOP.partner.x - g.x;
+            const dy = COOP.partner.y - g.y;
+            if (dx * dx + dy * dy < 44 * 44) {
+              STATE.gems.splice(i, 1);
+            }
           }
         }
         for (let i = STATE.crates.length - 1; i >= 0; i--) {
           const c = STATE.crates[i];
-          if (COOP.partner.connected && !COOP.partner.downed && Math.hypot(COOP.partner.x - c.x, COOP.partner.y - c.y) < 42) {
-            STATE.crates.splice(i, 1);
+          if (COOP.partner.connected && !COOP.partner.downed) {
+            const dx = COOP.partner.x - c.x;
+            const dy = COOP.partner.y - c.y;
+            if (dx * dx + dy * dy < 42 * 42) {
+              STATE.crates.splice(i, 1);
+            }
           }
         }
       }
-      coopManager.sendHostFrame(shots => buildHostSyncFrame(shots));
+      coopManager.sendHostFrame(
+        (shots, compact) => buildHostSyncFrame(shots, compact),
+        false,
+        () => buildHostPosFrame()
+      );
     } else if (COOP.role === 'guest') {
       if (STATE.mode !== 'PLAYING') {
         for (let i = STATE.projectiles.length - 1; i >= 0; i--) {
@@ -3886,7 +4159,7 @@ export function initGame(): void {
           proj.x += proj.vx * dt;
           proj.y += proj.vy * dt;
         }
-        const eBlend = 1 - Math.exp(-16 * dt);
+        const eBlend = 1 - Math.exp(-18 * dt);
         for (const e of STATE.enemies) {
           if (typeof e.targetX === 'number' && typeof e.targetY === 'number') {
             e.targetX += (e.vx || 0) * dt;
@@ -3986,16 +4259,18 @@ export function initGame(): void {
         p.vy = p.dashDirY * dashSpd;
         p.x += p.vx * dt;
         p.y += p.vy * dt;
-        STATE.particles.push({
-          x: p.x,
-          y: p.y,
-          vx: 0,
-          vy: 0,
-          life: 0.18,
-          maxLife: 0.18,
-          size: 13,
-          color: '#38bdf8'
-        });
+        if (STATE.particles.length < 160) {
+          STATE.particles.push({
+            x: p.x,
+            y: p.y,
+            vx: 0,
+            vy: 0,
+            life: 0.18,
+            maxLife: 0.18,
+            size: 13,
+            color: '#38bdf8'
+          });
+        }
       } else {
         if (STATE.keys['KeyW'] || STATE.keys['ArrowUp']) moveY -= 1;
         if (STATE.keys['KeyS'] || STATE.keys['ArrowDown']) moveY += 1;
@@ -4005,8 +4280,9 @@ export function initGame(): void {
           moveX = STATE.joystick.dx;
           moveY = STATE.joystick.dy;
         }
-        const len = Math.hypot(moveX, moveY);
-        if (len > 0.01) {
+        const lenSq = moveX * moveX + moveY * moveY;
+        if (lenSq > 0.0001) {
+          const len = Math.sqrt(lenSq);
           p.isMoving = true;
           const nx = moveX / len;
           const ny = moveY / len;
@@ -4032,11 +4308,13 @@ export function initGame(): void {
     p.y = Math.max(margin + topHudOffset, Math.min(curH - margin, p.y));
 
     let nearestEnemy: EnemyEntity | null = null;
-    let nearestDist = Infinity;
+    let nearestDistSq = Infinity;
     for (const e of STATE.enemies) {
-      const d = Math.hypot(e.x - p.x, e.y - p.y);
-      if (d < nearestDist) {
-        nearestDist = d;
+      const dx = e.x - p.x;
+      const dy = e.y - p.y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < nearestDistSq) {
+        nearestDistSq = dSq;
         nearestEnemy = e;
       }
     }
@@ -4101,7 +4379,10 @@ export function initGame(): void {
           const sy = p.y + Math.sin(a) * orbitR;
           if (!COOP.active || COOP.role === 'host') {
             for (const e of STATE.enemies) {
-              if (Math.hypot(e.x - sx, e.y - sy) < e.radius + 14) {
+              const dx = e.x - sx;
+              const dy = e.y - sy;
+              const rSum = e.radius + 14;
+              if (dx * dx + dy * dy < rSum * rSum) {
                 damageEnemy(e, 45 * p.damageMult * dt * 5, false);
               }
             }
@@ -4144,7 +4425,7 @@ export function initGame(): void {
       proj.x += proj.vx * dt;
       proj.y += proj.vy * dt;
 
-      if (proj.isGold && Math.random() < 0.65) {
+      if (proj.isGold && STATE.particles.length < 140 && Math.random() < 0.45) {
         STATE.particles.push({
           x: proj.x,
           y: proj.y,
@@ -4165,7 +4446,10 @@ export function initGame(): void {
 
       for (const e of STATE.enemies) {
         if (e.dead || (proj.hitSet && proj.hitSet.has(e))) continue;
-        if (Math.hypot(e.x - proj.x, e.y - proj.y) <= e.radius + proj.radius) {
+        const dx = e.x - proj.x;
+        const dy = e.y - proj.y;
+        const rSum = e.radius + proj.radius;
+        if (dx * dx + dy * dy <= rSum * rSum) {
           if (proj.hitSet) proj.hitSet.add(e);
           if (isHostOrSolo && proj.dmg > 0) {
             damageEnemy(e, proj.dmg, proj.crit);
@@ -4179,7 +4463,11 @@ export function initGame(): void {
             STATE.shockwaves.push({ x: proj.x, y: proj.y, radius: 8, maxRadius: proj.explode, color: proj.color, alpha: 0.85 });
             if (isHostOrSolo && proj.dmg > 0) {
               for (const other of STATE.enemies) {
-                if (!other.dead && other !== e && Math.hypot(other.x - proj.x, other.y - proj.y) <= proj.explode + other.radius) {
+                if (other.dead || other === e) continue;
+                const ox = other.x - proj.x;
+                const oy = other.y - proj.y;
+                const oSum = proj.explode + other.radius;
+                if (ox * ox + oy * oy <= oSum * oSum) {
                   damageEnemy(other, proj.dmg * 0.65, false);
                 }
               }
@@ -4262,9 +4550,14 @@ export function initGame(): void {
         }
       }
 
-      if (!COOP.downed && Math.hypot(e.x - p.x, e.y - p.y) < e.radius + p.radius - 3) {
-        handlePlayerDamage(e.dmg);
-        if ((STATE.mode as string) === 'END') return;
+      if (!COOP.downed) {
+        const dx = e.x - p.x;
+        const dy = e.y - p.y;
+        const rHit = e.radius + p.radius - 3;
+        if (dx * dx + dy * dy < rHit * rHit) {
+          handlePlayerDamage(e.dmg);
+          if ((STATE.mode as string) === 'END') return;
+        }
       }
     }
 
@@ -4285,31 +4578,42 @@ export function initGame(): void {
         STATE.enemyProjectiles.splice(i, 1);
         continue;
       }
-      if (!COOP.downed && Math.hypot(ep.x - p.x, ep.y - p.y) < ep.radius + p.radius - 3) {
-        handlePlayerDamage(ep.dmg);
-        STATE.enemyProjectiles.splice(i, 1);
-        if ((STATE.mode as string) === 'END') return;
+      if (!COOP.downed) {
+        const dx = ep.x - p.x;
+        const dy = ep.y - p.y;
+        const rHit = ep.radius + p.radius - 3;
+        if (dx * dx + dy * dy < rHit * rHit) {
+          handlePlayerDamage(ep.dmg);
+          STATE.enemyProjectiles.splice(i, 1);
+          if ((STATE.mode as string) === 'END') return;
+        }
       }
     }
 
     const nowSec = performance.now() / 1000;
+    const pickupR = p.radius + 14;
+    const pickupRSq = pickupR * pickupR;
+    const magnetRSq = p.magnetRadius * p.magnetRadius;
     for (let i = STATE.gems.length - 1; i >= 0; i--) {
       const g = STATE.gems[i];
       if (isHostOrSolo && COOP.active && COOP.partner.connected && !COOP.partner.downed) {
-        const pd = Math.hypot(COOP.partner.x - g.x, COOP.partner.y - g.y);
-        if (pd < 40) {
+        const pdx = COOP.partner.x - g.x;
+        const pdy = COOP.partner.y - g.y;
+        if (pdx * pdx + pdy * pdy < 40 * 40) {
           STATE.gems.splice(i, 1);
           continue;
         }
       }
       if (COOP.downed) continue;
-      const dist = Math.hypot(p.x - g.x, p.y - g.y);
-      if (dist < p.magnetRadius || g.magnetized) {
-        const ang = Math.atan2(p.y - g.y, p.x - g.x);
+      const dx = p.x - g.x;
+      const dy = p.y - g.y;
+      const distSq = dx * dx + dy * dy;
+      if (distSq < magnetRSq || g.magnetized) {
+        const ang = Math.atan2(dy, dx);
         g.x += Math.cos(ang) * 580 * dt;
         g.y += Math.sin(ang) * 580 * dt;
       }
-      if (dist < p.radius + 14) {
+      if (distSq < pickupRSq) {
         p.xp += g.xp;
         p.gold += g.gold;
         if (COOP.active && COOP.role === 'guest') {
@@ -4331,23 +4635,31 @@ export function initGame(): void {
       }
     }
 
+    const crateR = p.radius + 22;
+    const crateRSq = crateR * crateR;
     for (let i = STATE.crates.length - 1; i >= 0; i--) {
       const c = STATE.crates[i];
       c.pulse += dt * 4;
       if (isHostOrSolo && COOP.active && COOP.partner.connected && !COOP.partner.downed) {
-        if (Math.hypot(COOP.partner.x - c.x, COOP.partner.y - c.y) < 40) {
+        const pdx = COOP.partner.x - c.x;
+        const pdy = COOP.partner.y - c.y;
+        if (pdx * pdx + pdy * pdy < 40 * 40) {
           STATE.crates.splice(i, 1);
           continue;
         }
       }
-      if (!COOP.downed && Math.hypot(p.x - c.x, p.y - c.y) < p.radius + 22) {
-        if (COOP.active && COOP.role === 'guest') {
-          const key = `${Math.round(c.x / 24)}_${Math.round(c.y / 24)}`;
-          COOP.recentCrateUntil.set(key, nowSec + 3.0);
+      if (!COOP.downed) {
+        const dx = p.x - c.x;
+        const dy = p.y - c.y;
+        if (dx * dx + dy * dy < crateRSq) {
+          if (COOP.active && COOP.role === 'guest') {
+            const key = `${Math.round(c.x / 24)}_${Math.round(c.y / 24)}`;
+            COOP.recentCrateUntil.set(key, nowSec + 3.0);
+          }
+          STATE.crates.splice(i, 1);
+          openQuadraticBreach('OST SUPPLY CACHE BREACH', false);
+          return;
         }
-        STATE.crates.splice(i, 1);
-        openQuadraticBreach('OST SUPPLY CACHE BREACH', false);
-        return;
       }
     }
 
@@ -4381,79 +4693,102 @@ export function initGame(): void {
   // =========================================================================
   // 18. 2.5D ILLUSTRATED RENDERER
   // =========================================================================
+  let floorCacheCanvas: HTMLCanvasElement | null = null;
+  let floorCacheW = 0;
+  let floorCacheH = 0;
+  let floorCacheCoop = false;
+
   function drawArenaFloor(): void {
-    const w = arenaW();
-    const h = arenaH();
-    ctx.fillStyle = '#06100d';
-    ctx.fillRect(0, 0, w, h);
+    const w = Math.max(1, Math.round(arenaW()));
+    const h = Math.max(1, Math.round(arenaH()));
 
-    const cx = w / 2;
-    const cy = h / 2;
-    const maxR = Math.max(w, h) * 0.68;
-    const bgGrad = ctx.createRadialGradient(cx, cy, 40, cx, cy, maxR);
-    bgGrad.addColorStop(0, '#0f2a22');
-    bgGrad.addColorStop(0.55, '#091813');
-    bgGrad.addColorStop(1, '#040a08');
-    ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, w, h);
+    if (
+      !floorCacheCanvas ||
+      floorCacheW !== w ||
+      floorCacheH !== h ||
+      floorCacheCoop !== COOP.active
+    ) {
+      if (!floorCacheCanvas) {
+        floorCacheCanvas = document.createElement('canvas');
+      }
+      floorCacheCanvas.width = w;
+      floorCacheCanvas.height = h;
+      floorCacheW = w;
+      floorCacheH = h;
+      floorCacheCoop = COOP.active;
 
-    ctx.strokeStyle = 'rgba(16, 185, 129, 0.065)';
-    ctx.lineWidth = 1;
-    const step = 64;
-    ctx.beginPath();
-    for (let x = 0; x <= w; x += step) {
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
+      const fctx = floorCacheCanvas.getContext('2d')!;
+      fctx.fillStyle = '#06100d';
+      fctx.fillRect(0, 0, w, h);
+
+      const cx = w / 2;
+      const cy = h / 2;
+      const maxR = Math.max(w, h) * 0.68;
+      const bgGrad = fctx.createRadialGradient(cx, cy, 40, cx, cy, maxR);
+      bgGrad.addColorStop(0, '#0f2a22');
+      bgGrad.addColorStop(0.55, '#091813');
+      bgGrad.addColorStop(1, '#040a08');
+      fctx.fillStyle = bgGrad;
+      fctx.fillRect(0, 0, w, h);
+
+      fctx.strokeStyle = 'rgba(16, 185, 129, 0.065)';
+      fctx.lineWidth = 1;
+      const step = 64;
+      fctx.beginPath();
+      for (let x = 0; x <= w; x += step) {
+        fctx.moveTo(x, 0);
+        fctx.lineTo(x, h);
+      }
+      for (let y = 0; y <= h; y += step) {
+        fctx.moveTo(0, y);
+        fctx.lineTo(w, y);
+      }
+      fctx.stroke();
+
+      if (COOP.active) {
+        fctx.strokeStyle = 'rgba(34, 211, 238, 0.35)';
+        fctx.lineWidth = 3;
+        fctx.strokeRect(4, 4, w - 8, h - 8);
+      }
+
+      fctx.save();
+      fctx.translate(cx, cy + 16);
+      const xSize = Math.min(w, h) * 0.22;
+
+      fctx.strokeStyle = 'rgba(16, 185, 129, 0.15)';
+      fctx.lineWidth = 6;
+      fctx.lineCap = 'round';
+      fctx.beginPath();
+      fctx.moveTo(-xSize, -xSize);
+      fctx.lineTo(xSize, xSize);
+      fctx.moveTo(xSize, -xSize);
+      fctx.lineTo(-xSize, xSize);
+      fctx.stroke();
+
+      fctx.strokeStyle = 'rgba(251, 191, 36, 0.09)';
+      fctx.lineWidth = 2;
+      fctx.beginPath();
+      fctx.arc(0, 0, xSize * 1.25, 0, Math.PI * 2);
+      fctx.stroke();
+
+      fctx.textAlign = 'center';
+      fctx.font = '800 18px "JetBrains Mono", monospace';
+      fctx.fillStyle = 'rgba(251, 191, 36, 0.20)';
+      fctx.fillText('A · C', 0, -xSize * 0.58);
+
+      fctx.fillStyle = 'rgba(52, 211, 153, 0.20)';
+      fctx.fillText('B', 0, xSize * 0.72);
+
+      fctx.font = '700 15px "JetBrains Mono", monospace';
+      fctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
+      fctx.fillText('_____', -xSize * 0.78, -6);
+      fctx.fillText('a', -xSize * 0.78, 16);
+      fctx.fillText('_____', xSize * 0.78, -6);
+      fctx.fillText('a', xSize * 0.78, 16);
+      fctx.restore();
     }
-    for (let y = 0; y <= h; y += step) {
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-    }
-    ctx.stroke();
 
-    if (COOP.active) {
-      ctx.save();
-      ctx.strokeStyle = 'rgba(34, 211, 238, 0.35)';
-      ctx.lineWidth = 3;
-      ctx.strokeRect(4, 4, w - 8, h - 8);
-      ctx.restore();
-    }
-
-    ctx.save();
-    ctx.translate(cx, cy + 16);
-    const xSize = Math.min(w, h) * 0.22;
-
-    ctx.strokeStyle = 'rgba(16, 185, 129, 0.15)';
-    ctx.lineWidth = 6;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(-xSize, -xSize);
-    ctx.lineTo(xSize, xSize);
-    ctx.moveTo(xSize, -xSize);
-    ctx.lineTo(-xSize, xSize);
-    ctx.stroke();
-
-    ctx.strokeStyle = 'rgba(251, 191, 36, 0.09)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(0, 0, xSize * 1.25, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.textAlign = 'center';
-    ctx.font = '800 18px "JetBrains Mono", monospace';
-    ctx.fillStyle = 'rgba(251, 191, 36, 0.20)';
-    ctx.fillText('A · C', 0, -xSize * 0.58);
-
-    ctx.fillStyle = 'rgba(52, 211, 153, 0.20)';
-    ctx.fillText('B', 0, xSize * 0.72);
-
-    ctx.font = '700 15px "JetBrains Mono", monospace';
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
-    ctx.fillText('_____', -xSize * 0.78, -6);
-    ctx.fillText('a', -xSize * 0.78, 16);
-    ctx.fillText('_____', xSize * 0.78, -6);
-    ctx.fillText('a', xSize * 0.78, 16);
-    ctx.restore();
+    ctx.drawImage(floorCacheCanvas, 0, 0, w, h);
   }
 
   function drawDistinctAlien(e: EnemyEntity): void {
@@ -5067,8 +5402,10 @@ export function initGame(): void {
       ctx.translate(proj.x, proj.y);
       if (worldItemScale !== 1.0) ctx.scale(worldItemScale, worldItemScale);
       if (proj.isGold) {
-        ctx.shadowColor = '#fbbf24';
-        ctx.shadowBlur = 14;
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.28)';
+        ctx.beginPath();
+        ctx.arc(0, 0, proj.radius * 1.75, 0, Math.PI * 2);
+        ctx.fill();
       }
       ctx.fillStyle = proj.color;
       ctx.beginPath();
