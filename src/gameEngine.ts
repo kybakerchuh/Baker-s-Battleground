@@ -779,6 +779,8 @@ export function initGame(): void {
     hero: OperativeHero;
     x: number;
     y: number;
+    vx: number;
+    vy: number;
     radius: number;
     facingAngle: number;
     walkCycle: number;
@@ -890,7 +892,6 @@ export function initGame(): void {
     roomCode: string | null;
     seq: number;
     downed: boolean;
-    queuedShots: SyncShot[];
     teamPulseOut: number;
     ultPulseOut: number;
     lastTeamPulseSeen: number;
@@ -909,6 +910,9 @@ export function initGame(): void {
       targetX: number;
       targetY: number;
       ang: number;
+      targetAng: number;
+      recoil: number;
+      lastPacketMs: number;
       hp: number;
       maxHp: number;
       deaths: number;
@@ -924,13 +928,14 @@ export function initGame(): void {
     };
   }
 
+  let nextEnemyId = 1;
+
   const COOP: CoopRuntime = {
     active: false,
     role: 'none',
     roomCode: null,
     seq: 0,
     downed: false,
-    queuedShots: [],
     teamPulseOut: 0,
     ultPulseOut: 0,
     lastTeamPulseSeen: 0,
@@ -949,6 +954,9 @@ export function initGame(): void {
       targetX: COOP_WORLD_W * 0.64,
       targetY: COOP_WORLD_H * 0.5,
       ang: 0,
+      targetAng: 0,
+      recoil: 0,
+      lastPacketMs: 0,
       hp: 115,
       maxHp: 115,
       deaths: 0,
@@ -1156,6 +1164,7 @@ export function initGame(): void {
   // 9. CORE GAME STATE
   // =========================================================================
   interface EnemyEntity {
+    id?: number;
     alienLevel: number;
     archetype: string;
     name: string;
@@ -1163,6 +1172,10 @@ export function initGame(): void {
     bossLabel: string | null;
     x: number;
     y: number;
+    vx?: number;
+    vy?: number;
+    targetX?: number;
+    targetY?: number;
     radius: number;
     hp: number;
     maxHp: number;
@@ -1857,7 +1870,6 @@ export function initGame(): void {
     COOP.roomCode = null;
     COOP.seq = 0;
     COOP.downed = false;
-    COOP.queuedShots = [];
     COOP.teamPulseOut = 0;
     COOP.ultPulseOut = 0;
     COOP.lastTeamPulseSeen = 0;
@@ -1869,6 +1881,11 @@ export function initGame(): void {
     COOP.partner.downed = false;
     COOP.partner.solving = false;
     COOP.partner.dash = false;
+    COOP.partner.vx = 0;
+    COOP.partner.vy = 0;
+    COOP.partner.recoil = 0;
+    COOP.partner.targetAng = 0;
+    COOP.partner.lastPacketMs = 0;
   }
 
   function enqueueCoopShot(proj: {
@@ -1887,8 +1904,8 @@ export function initGame(): void {
     bounce?: boolean;
     explode: number;
   }): void {
-    if (!COOP.active || COOP.queuedShots.length >= 40) return;
-    COOP.queuedShots.push({
+    if (!COOP.active) return;
+    coopManager.queueLocalShot({
       x: Math.round(proj.x),
       y: Math.round(proj.y),
       vx: Math.round(proj.vx),
@@ -1967,12 +1984,12 @@ export function initGame(): void {
     return p ? { x: p.x, y: p.y } : null;
   }
 
-  function buildHostSyncFrame(): HostSyncFrame {
+  function buildHostSyncFrame(shots: SyncShot[] = []): HostSyncFrame {
     const p = STATE.player!;
     const primaryW = STATE.weapons[0] || { id: p.hero.weapon, tier: 1 };
     const tokar = STATE.enemies.find(e => e.bossLabel === 'TOKAR');
     const baker = STATE.enemies.find(e => e.bossLabel === 'BAKER');
-    const shots = COOP.queuedShots.splice(0, 40);
+    const isActiveMove = STATE.mode === 'PLAYING' && !COOP.downed;
 
     const frame: HostSyncFrame = {
       seq: ++COOP.seq,
@@ -1980,6 +1997,8 @@ export function initGame(): void {
       timer: Math.max(0, Number(STATE.waveTimer.toFixed(1))),
       x: Math.round(p.x),
       y: Math.round(p.y),
+      vx: isActiveMove ? Math.round(p.vx || 0) : 0,
+      vy: isActiveMove ? Math.round(p.vy || 0) : 0,
       ang: Number(p.facingAngle.toFixed(2)),
       hp: Math.max(0, Math.round(p.hp)),
       maxHp: Math.max(1, Math.round(p.maxHp)),
@@ -1995,12 +2014,15 @@ export function initGame(): void {
       teamPulse: COOP.teamPulseOut,
       enemies: STATE.enemies.slice(0, 75).map(e => {
         const mapped: {
+          id?: number;
           lv: number;
           ar: string;
           b?: number;
           bl?: string;
           x: number;
           y: number;
+          vx?: number;
+          vy?: number;
           r: number;
           hp: number;
           mhp: number;
@@ -2009,11 +2031,14 @@ export function initGame(): void {
           hf: number;
           lp: number;
         } = {
+          id: e.id,
           lv: e.alienLevel,
           ar: e.archetype,
           b: e.isBoss ? 1 : 0,
           x: Math.round(e.x),
           y: Math.round(e.y),
+          vx: Math.round(e.vx || 0),
+          vy: Math.round(e.vy || 0),
           r: Math.round(e.radius),
           hp: Math.max(0, Math.round(e.hp)),
           mhp: Math.max(1, Math.round(e.maxHp)),
@@ -2059,14 +2084,16 @@ export function initGame(): void {
     return frame;
   }
 
-  function buildGuestSyncFrame(): GuestSyncFrame {
+  function buildGuestSyncFrame(shots: SyncShot[] = []): GuestSyncFrame {
     const p = STATE.player!;
     const primaryW = STATE.weapons[0] || { id: p.hero.weapon, tier: 1 };
-    const shots = COOP.queuedShots.splice(0, 40);
+    const isActiveMove = STATE.mode === 'PLAYING' && !COOP.downed;
     return {
       seq: ++COOP.seq,
       x: Math.round(p.x),
       y: Math.round(p.y),
+      vx: isActiveMove ? Math.round(p.vx || 0) : 0,
+      vy: isActiveMove ? Math.round(p.vy || 0) : 0,
       ang: Number(p.facingAngle.toFixed(2)),
       hp: Math.max(0, Math.round(p.hp)),
       maxHp: Math.max(1, Math.round(p.maxHp)),
@@ -2088,10 +2115,21 @@ export function initGame(): void {
   function handleIncomingHostFrame(frame: HostSyncFrame): void {
     if (!COOP.active || COOP.role !== 'guest') return;
 
+    const firstPacket = !COOP.partner.connected;
     COOP.partner.connected = true;
+    COOP.partner.lastPacketMs = performance.now();
+    if (firstPacket) {
+      COOP.partner.x = frame.x;
+      COOP.partner.y = frame.y;
+    }
     COOP.partner.targetX = frame.x;
     COOP.partner.targetY = frame.y;
-    COOP.partner.ang = frame.ang ?? COOP.partner.ang;
+    COOP.partner.vx = frame.vx ?? 0;
+    COOP.partner.vy = frame.vy ?? 0;
+    if (typeof frame.ang === 'number') {
+      COOP.partner.targetAng = frame.ang;
+      if (firstPacket) COOP.partner.ang = frame.ang;
+    }
     COOP.partner.hp = frame.hp;
     COOP.partner.maxHp = frame.maxHp;
     COOP.partner.deaths = frame.deaths ?? 0;
@@ -2140,9 +2178,35 @@ export function initGame(): void {
     }
 
     if (Array.isArray(frame.enemies)) {
+      const existingById = new Map<number, EnemyEntity>();
+      for (const cur of STATE.enemies) {
+        if (typeof cur.id === 'number') existingById.set(cur.id, cur);
+      }
       STATE.enemies = frame.enemies.map(se => {
+        const prev = typeof se.id === 'number' ? existingById.get(se.id) : undefined;
+        if (prev) {
+          const drift = Math.hypot(se.x - prev.x, se.y - prev.y);
+          prev.targetX = se.x;
+          prev.targetY = se.y;
+          prev.vx = se.vx ?? 0;
+          prev.vy = se.vy ?? 0;
+          if (drift > 140) {
+            prev.x = se.x;
+            prev.y = se.y;
+          } else {
+            prev.x += (se.x - prev.x) * 0.4;
+            prev.y += (se.y - prev.y) * 0.4;
+          }
+          prev.hp = se.hp;
+          prev.maxHp = se.mhp;
+          prev.stunTimer = se.st || 0;
+          prev.chillTimer = se.ch || 0;
+          if (se.hf > 0) prev.hitFlash = 0.08;
+          return prev;
+        }
         const spec = ALIEN_SPECIES[se.lv] || ALIEN_SPECIES[1];
         return {
+          id: se.id,
           alienLevel: se.lv,
           archetype: se.ar || spec.archetype,
           name: se.bl || spec.name,
@@ -2150,6 +2214,10 @@ export function initGame(): void {
           bossLabel: se.bl || null,
           x: se.x,
           y: se.y,
+          vx: se.vx ?? 0,
+          vy: se.vy ?? 0,
+          targetX: se.x,
+          targetY: se.y,
           radius: se.r || spec.radius,
           hp: se.hp,
           maxHp: se.mhp,
@@ -2213,8 +2281,9 @@ export function initGame(): void {
       }));
     }
 
-    if (Array.isArray(frame.shots)) {
+    if (Array.isArray(frame.shots) && frame.shots.length > 0) {
       frame.shots.forEach(s => spawnRemoteShot(s, true));
+      COOP.partner.recoil = 6.5;
     }
 
     if (frame.ended && STATE.mode !== 'END') {
@@ -2227,10 +2296,21 @@ export function initGame(): void {
   function handleIncomingGuestFrame(frame: GuestSyncFrame): void {
     if (!COOP.active || COOP.role !== 'host') return;
 
+    const firstPacket = !COOP.partner.connected;
     COOP.partner.connected = true;
+    COOP.partner.lastPacketMs = performance.now();
+    if (firstPacket) {
+      COOP.partner.x = frame.x;
+      COOP.partner.y = frame.y;
+    }
     COOP.partner.targetX = frame.x;
     COOP.partner.targetY = frame.y;
-    COOP.partner.ang = frame.ang ?? COOP.partner.ang;
+    COOP.partner.vx = frame.vx ?? 0;
+    COOP.partner.vy = frame.vy ?? 0;
+    if (typeof frame.ang === 'number') {
+      COOP.partner.targetAng = frame.ang;
+      if (firstPacket) COOP.partner.ang = frame.ang;
+    }
     COOP.partner.hp = frame.hp;
     COOP.partner.maxHp = frame.maxHp;
     COOP.partner.deaths = frame.deaths ?? 0;
@@ -2264,8 +2344,9 @@ export function initGame(): void {
       }
     }
 
-    if (Array.isArray(frame.shots)) {
+    if (Array.isArray(frame.shots) && frame.shots.length > 0) {
       frame.shots.forEach(s => spawnRemoteShot(s, false));
+      COOP.partner.recoil = 6.5;
     }
 
     // If Host is already downed and Guest just became downed too -> team defeat!
@@ -2278,6 +2359,15 @@ export function initGame(): void {
 
   coopManager.onHostFrame(handleIncomingHostFrame);
   coopManager.onGuestFrame(handleIncomingGuestFrame);
+  coopManager.onShotsReceived((fromRole, shots) => {
+    if (!COOP.active || COOP.role === 'none' || fromRole === COOP.role || shots.length === 0) return;
+    const visualOnly = COOP.role === 'guest';
+    shots.forEach(s => spawnRemoteShot(s, visualOnly));
+    COOP.partner.recoil = 6.5;
+    if (typeof shots[0].vx === 'number' && typeof shots[0].vy === 'number' && (shots[0].vx !== 0 || shots[0].vy !== 0)) {
+      COOP.partner.targetAng = Math.atan2(shots[0].vy, shots[0].vx);
+    }
+  });
 
   // =========================================================================
   // 11. PLAYER & 4-TIER WEAPON MERGING
@@ -2287,6 +2377,8 @@ export function initGame(): void {
       hero,
       x: arenaW() / 2,
       y: arenaH() / 2,
+      vx: 0,
+      vy: 0,
       radius: !COOP.active && isMobileLandscape() ? 14 : 20,
       facingAngle: 0,
       walkCycle: 0,
@@ -2364,8 +2456,8 @@ export function initGame(): void {
           p.invulnTimer = 999;
           sfx.play('wrong');
           spawnFloatingText(p.x, p.y - 44, 'DOWNED! TEAMMATE CAN CARRY WAVE TO REVIVE!', '#fbbf24', 17);
-          if (COOP.role === 'host') coopManager.sendHostFrame(buildHostSyncFrame(), true);
-          else if (COOP.role === 'guest') coopManager.sendGuestFrame(buildGuestSyncFrame(), true);
+          if (COOP.role === 'host') coopManager.sendHostFrame(shots => buildHostSyncFrame(shots), true);
+          else if (COOP.role === 'guest') coopManager.sendGuestFrame(shots => buildGuestSyncFrame(shots), true);
           return;
         }
         endGame(false);
@@ -2459,6 +2551,7 @@ export function initGame(): void {
     const speedScale = (1 + Math.min(0.35, (STATE.wave - 1) * 0.03)) * icfg.speedMult;
 
     STATE.enemies.push({
+      id: nextEnemyId++,
       alienLevel: spec.level,
       archetype: spec.archetype,
       name: spec.name,
@@ -2466,6 +2559,8 @@ export function initGame(): void {
       bossLabel: null,
       x: pos.x,
       y: pos.y,
+      vx: 0,
+      vy: 0,
       radius: spec.radius,
       hp: Math.round(spec.baseHp * waveScale),
       maxHp: Math.round(spec.baseHp * waveScale),
@@ -2493,6 +2588,7 @@ export function initGame(): void {
     const isTokar = bossKey === 'TOKAR';
 
     STATE.enemies.push({
+      id: nextEnemyId++,
       alienLevel: 10,
       archetype: isTokar ? 'megaTokar' : 'megaBaker',
       name: bossKey,
@@ -2500,6 +2596,8 @@ export function initGame(): void {
       bossLabel: bossKey,
       x: pos.x,
       y: pos.y,
+      vx: 0,
+      vy: 0,
       radius: 68,
       hp: megaHp,
       maxHp: megaHp,
@@ -2574,7 +2672,7 @@ export function initGame(): void {
     }
 
     if (COOP.active && COOP.role === 'host') {
-      coopManager.sendHostFrame(buildHostSyncFrame(), true);
+      coopManager.sendHostFrame(shots => buildHostSyncFrame(shots), true);
     }
     updateHUD();
   }
@@ -3586,7 +3684,7 @@ export function initGame(): void {
     const wasCoop = COOP.active;
     if (COOP.active) {
       if (COOP.role === 'host') {
-        coopManager.sendHostFrame(buildHostSyncFrame(), true);
+        coopManager.sendHostFrame(shots => buildHostSyncFrame(shots), true);
         void coopManager.endCoopMatch();
       }
     }
@@ -3645,17 +3743,49 @@ export function initGame(): void {
     // Grant local player stasis shield while solving an OST Breach or in Armory
     if (STATE.mode !== 'PLAYING' && !COOP.downed) {
       p.invulnTimer = Math.max(p.invulnTimer, 0.35);
+      p.vx = 0;
+      p.vy = 0;
     }
 
-    // Interpolate Partner position smoothly
+    // Extrapolate + damp Partner position, angle & gun recoil at smooth 60fps
     if (COOP.partner.connected) {
       const prevX = COOP.partner.x;
       const prevY = COOP.partner.y;
-      const lerpAmt = Math.min(1, dt * 15);
-      COOP.partner.x += (COOP.partner.targetX - COOP.partner.x) * lerpAmt;
-      COOP.partner.y += (COOP.partner.targetY - COOP.partner.y) * lerpAmt;
+      const nowMs = performance.now();
+      if (nowMs - COOP.partner.lastPacketMs < 240 && !COOP.partner.downed && !COOP.partner.solving) {
+        const curW = arenaW();
+        const curH = arenaH();
+        COOP.partner.targetX = Math.max(28, Math.min(curW - 28, COOP.partner.targetX + COOP.partner.vx * dt));
+        COOP.partner.targetY = Math.max(84, Math.min(curH - 28, COOP.partner.targetY + COOP.partner.vy * dt));
+      }
+
+      const posBlend = 1 - Math.exp(-24 * dt);
+      COOP.partner.x += (COOP.partner.targetX - COOP.partner.x) * posBlend;
+      COOP.partner.y += (COOP.partner.targetY - COOP.partner.y) * posBlend;
+
+      const angDiff = Math.atan2(
+        Math.sin(COOP.partner.targetAng - COOP.partner.ang),
+        Math.cos(COOP.partner.targetAng - COOP.partner.ang)
+      );
+      COOP.partner.ang += angDiff * (1 - Math.exp(-22 * dt));
+      COOP.partner.recoil = Math.max(0, COOP.partner.recoil - dt * 26);
+
+      if (COOP.partner.dash) {
+        STATE.particles.push({
+          x: COOP.partner.x,
+          y: COOP.partner.y,
+          vx: 0,
+          vy: 0,
+          life: 0.16,
+          maxLife: 0.16,
+          size: 12,
+          color: '#38bdf8'
+        });
+      }
+
       const moved = Math.hypot(COOP.partner.x - prevX, COOP.partner.y - prevY);
-      COOP.partner.isMoving = moved > 0.35;
+      const hasVel = Math.hypot(COOP.partner.vx, COOP.partner.vy) > 12;
+      COOP.partner.isMoving = !COOP.partner.downed && (hasVel || moved > 0.35);
       if (COOP.partner.isMoving) {
         COOP.partner.walkCycle += dt * 14;
       }
@@ -3663,7 +3793,7 @@ export function initGame(): void {
     }
 
     if (COOP.role === 'host') {
-      // While host is in MATH/UPGRADE/SHOP modal, enemies keep battling partner cleanly
+      // While host is in MATH/UPGRADE/SHOP/PAUSED/TOPIC modal, enemies keep battling partner cleanly
       if (STATE.mode !== 'PLAYING') {
         STATE.time += dt;
         if (STATE.mode !== 'SHOP') {
@@ -3714,6 +3844,8 @@ export function initGame(): void {
           if (e.hitFlash > 0) e.hitFlash -= dt;
           if (e.stunTimer > 0) {
             e.stunTimer -= dt;
+            e.vx = 0;
+            e.vy = 0;
             continue;
           }
           if (e.chillTimer > 0) e.chillTimer -= dt;
@@ -3721,8 +3853,10 @@ export function initGame(): void {
           if (!target) continue;
           const ang = Math.atan2(target.y - e.y, target.x - e.x);
           const spd = e.speed * (e.chillTimer > 0 ? 0.55 : 1.0);
-          e.x += Math.cos(ang) * spd * dt;
-          e.y += Math.sin(ang) * spd * dt;
+          e.vx = Math.cos(ang) * spd;
+          e.vy = Math.sin(ang) * spd;
+          e.x += e.vx * dt;
+          e.y += e.vy * dt;
           e.legPhase += dt * (spd * 0.085);
         }
 
@@ -3739,9 +3873,31 @@ export function initGame(): void {
           }
         }
       }
-      coopManager.sendHostFrame(buildHostSyncFrame());
+      coopManager.sendHostFrame(shots => buildHostSyncFrame(shots));
     } else if (COOP.role === 'guest') {
-      coopManager.sendGuestFrame(buildGuestSyncFrame());
+      if (STATE.mode !== 'PLAYING') {
+        for (let i = STATE.projectiles.length - 1; i >= 0; i--) {
+          const proj = STATE.projectiles[i];
+          proj.life -= dt;
+          if (proj.life <= 0) {
+            STATE.projectiles.splice(i, 1);
+            continue;
+          }
+          proj.x += proj.vx * dt;
+          proj.y += proj.vy * dt;
+        }
+        const eBlend = 1 - Math.exp(-16 * dt);
+        for (const e of STATE.enemies) {
+          if (typeof e.targetX === 'number' && typeof e.targetY === 'number') {
+            e.targetX += (e.vx || 0) * dt;
+            e.targetY += (e.vy || 0) * dt;
+            e.x += (e.targetX - e.x) * eBlend;
+            e.y += (e.targetY - e.y) * eBlend;
+            e.legPhase += dt * Math.hypot(e.vx || 0, e.vy || 0) * 0.085;
+          }
+        }
+      }
+      coopManager.sendGuestFrame(shots => buildGuestSyncFrame(shots));
     }
     updateHUD();
   }
@@ -3820,12 +3976,16 @@ export function initGame(): void {
       let moveX = 0;
       let moveY = 0;
       p.isMoving = false;
+      p.vx = 0;
+      p.vy = 0;
       if (p.dashActiveTimer > 0) {
         p.dashActiveTimer -= dt;
         p.isMoving = true;
         const dashSpd = 800;
-        p.x += p.dashDirX * dashSpd * dt;
-        p.y += p.dashDirY * dashSpd * dt;
+        p.vx = p.dashDirX * dashSpd;
+        p.vy = p.dashDirY * dashSpd;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
         STATE.particles.push({
           x: p.x,
           y: p.y,
@@ -3851,13 +4011,17 @@ export function initGame(): void {
           const nx = moveX / len;
           const ny = moveY / len;
           const spd = p.baseSpeed * p.speedMult;
-          p.x += nx * spd * dt;
-          p.y += ny * spd * dt;
+          p.vx = nx * spd;
+          p.vy = ny * spd;
+          p.x += p.vx * dt;
+          p.y += p.vy * dt;
           p.walkCycle += dt * 14;
         }
       }
     } else {
       p.isMoving = false;
+      p.vx = 0;
+      p.vy = 0;
     }
 
     const curW = arenaW();
@@ -4040,20 +4204,34 @@ export function initGame(): void {
       if (e.hitFlash > 0) e.hitFlash -= dt;
       if (e.stunTimer > 0) {
         e.stunTimer -= dt;
+        e.vx = 0;
+        e.vy = 0;
         continue;
       }
       if (e.chillTimer > 0) e.chillTimer -= dt;
 
-      const target = getNearestTargetPosition(e.x, e.y);
-      const tx = target ? target.x : p.x;
-      const ty = target ? target.y : p.y;
-      const angleToPlayer = Math.atan2(ty - e.y, tx - e.x);
-      const speedMult = e.chillTimer > 0 ? 0.55 : 1.0;
-      const moveSpd = e.speed * speedMult;
+      let angleToPlayer = 0;
+      if (!isHostOrSolo && typeof e.targetX === 'number' && typeof e.targetY === 'number') {
+        e.targetX += (e.vx || 0) * dt;
+        e.targetY += (e.vy || 0) * dt;
+        const blend = 1 - Math.exp(-18 * dt);
+        e.x += (e.targetX - e.x) * blend;
+        e.y += (e.targetY - e.y) * blend;
+        e.legPhase += dt * (Math.hypot(e.vx || 0, e.vy || 0) * 0.085);
+      } else {
+        const target = getNearestTargetPosition(e.x, e.y);
+        const tx = target ? target.x : p.x;
+        const ty = target ? target.y : p.y;
+        angleToPlayer = Math.atan2(ty - e.y, tx - e.x);
+        const speedMult = e.chillTimer > 0 ? 0.55 : 1.0;
+        const moveSpd = e.speed * speedMult;
 
-      e.x += Math.cos(angleToPlayer) * moveSpd * dt;
-      e.y += Math.sin(angleToPlayer) * moveSpd * dt;
-      e.legPhase += dt * (moveSpd * 0.085);
+        e.vx = Math.cos(angleToPlayer) * moveSpd;
+        e.vy = Math.sin(angleToPlayer) * moveSpd;
+        e.x += e.vx * dt;
+        e.y += e.vy * dt;
+        e.legPhase += dt * (moveSpd * 0.085);
+      }
 
       if (isHostOrSolo && e.shootCd < 100) {
         e.shootTimer -= dt;
@@ -4761,7 +4939,7 @@ export function initGame(): void {
         facingAngle: pt.ang,
         walkCycle: pt.walkCycle,
         isMoving: pt.isMoving,
-        recoil: 0,
+        recoil: pt.recoil,
         invulnTimer: pt.solving ? 1 : 0,
         orbitShields: 0,
         orbitAngle: pt.orbitAngle
@@ -5122,10 +5300,17 @@ export function initGame(): void {
     COOP.partner.heroId = isHost ? r.guestHeroId || 'nova' : r.hostHeroId || 'nova';
     COOP.partner.x = isHost ? COOP_WORLD_W * 0.64 : COOP_WORLD_W * 0.36;
     COOP.partner.y = COOP_WORLD_H * 0.5;
+    COOP.partner.vx = 0;
+    COOP.partner.vy = 0;
     COOP.partner.targetX = COOP.partner.x;
     COOP.partner.targetY = COOP.partner.y;
+    COOP.partner.ang = 0;
+    COOP.partner.targetAng = 0;
+    COOP.partner.recoil = 0;
+    COOP.partner.lastPacketMs = performance.now();
     COOP.partner.connected = true;
     COOP.partner.downed = false;
+    nextEnemyId = 1;
 
     sfx.init();
     pendingGuestRun = null;
@@ -5171,7 +5356,7 @@ export function initGame(): void {
     STATE.mode = 'PLAYING';
     startWave(1);
     if (!isHost) {
-      coopManager.sendGuestFrame(buildGuestSyncFrame(), true);
+      coopManager.sendGuestFrame(shots => buildGuestSyncFrame(shots), true);
     }
     updateHUD();
   }
@@ -5251,7 +5436,7 @@ export function initGame(): void {
 
     if (STATE.mode === 'PLAYING') {
       update(dt);
-    } else if (COOP.active && (STATE.mode === 'MATH' || STATE.mode === 'UPGRADE' || STATE.mode === 'SHOP')) {
+    } else if (COOP.active && STATE.mode !== 'TITLE' && STATE.mode !== 'END') {
       stepCoopBackgroundSimulation(dt);
     }
     render();

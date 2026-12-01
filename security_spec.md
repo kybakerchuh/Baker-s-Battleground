@@ -9,6 +9,7 @@
 6. **Strict Bounds & Schema:** Every string has bounded `.size()`, every ID matches `^[a-zA-Z0-9_\-]+$`, integer counters cannot be negative, rates stay in `[0, 100]`, and `totalCorrect <= totalAttempted` / `correct <= attempted` always holds.
 7. **Immutable Game Logs:** Historical `games/{gameId}` records cannot be updated or deleted once recorded, and leaderboard records cannot be deleted by clients.
 8. **Room-Code-Only Co-op Isolation (`/coopRooms/{roomCode}`):** Co-op rooms cannot be listed (`allow list: if false;`), require exact 6-character `^[A-Z0-9]{6}$` room codes to fetch (`allow get` when signed in), can only be created by the verified `hostUid`, allow joining only when `status == 'waiting'` and unclaimed, and restrict all updates strictly to `hostUid` or `guestUid` action allowlists with bounded native Maps/Lists.
+9. **Split Co-op Sync Channel Isolation (`/coopRooms/{roomCode}/sync/{channelId}`):** Sync channels allow only `channelId in ['host', 'guest']`, cannot be listed (`allow list: if false;`), can only be read by the parent room's `hostUid` or `guestUid`, restrict `'host'` writes exclusively to `hostUid` (validated by `isValidHostSyncMap`), and restrict `'guest'` writes exclusively to `guestUid` (validated by `isValidGuestSyncMap`).
 
 ## 2. The "Dirty Dozen" Attack Payloads (All Must Return PERMISSION_DENIED)
 1. **Unauthenticated Read/Write on Private User Data:** Reading or writing `/users/userA` with `request.auth == null`.

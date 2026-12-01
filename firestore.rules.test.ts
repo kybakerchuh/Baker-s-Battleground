@@ -45,11 +45,11 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenCase[] = [
   },
   {
     id: 5,
-    name: 'Cross-Owner Room / Leaderboard Write / UID Spoofing',
-    targetPath: '/coopRooms/ABC234',
+    name: 'Cross-Owner Room / Leaderboard Write / UID Spoofing / Sync Channel Hijack',
+    targetPath: '/coopRooms/ABC234/sync/host',
     operation: 'create',
     expectedResult: 'PERMISSION_DENIED',
-    description: 'Reject userB spoofing hostUid or pre-populating guestUid on room creation.'
+    description: 'Reject non-host writing sync/host, non-guest writing sync/guest, or spoofing hostUid/guestUid.'
   },
   {
     id: 6,

@@ -38,12 +38,15 @@ export interface SyncShot {
 }
 
 export interface SyncEnemy {
+  id?: number;
   lv: number;
   ar: string;
   b?: number;
   bl?: string;
   x: number;
   y: number;
+  vx?: number;
+  vy?: number;
   r: number;
   hp: number;
   mhp: number;
@@ -180,9 +183,19 @@ function sanitizeHeroOrTopicId(val: string, fallback: string): string {
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' }
-  ]
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun3.l.google.com:19302' }
+  ],
+  iceCandidatePoolSize: 4
 };
+
+type WebRtcWirePacket =
+  | { kind: 'host'; data: HostSyncFrame }
+  | { kind: 'guest'; data: GuestSyncFrame }
+  | { kind: 'shots'; from: 'host' | 'guest'; shots: SyncShot[] }
+  | { kind: 'ping'; t: number }
+  | { kind: 'pong'; t: number };
 
 export class CoopRoomManager {
   private state: CoopStateSnapshot = {
@@ -197,21 +210,32 @@ export class CoopRoomManager {
   private roomListeners = new Set<(snap: CoopStateSnapshot) => void>();
   private hostFrameListeners = new Set<(frame: HostSyncFrame) => void>();
   private guestFrameListeners = new Set<(frame: GuestSyncFrame) => void>();
+  private shotsListeners = new Set<(fromRole: 'host' | 'guest', shots: SyncShot[]) => void>();
 
   private unsubRoom: (() => void) | null = null;
+  private unsubSync: (() => void) | null = null;
   private pc: RTCPeerConnection | null = null;
-  private dc: RTCDataChannel | null = null;
+  private dcFast: RTCDataChannel | null = null;
+  private dcReliable: RTCDataChannel | null = null;
+  private webrtcPeerConfirmed = false;
+  private pingTimer: number | null = null;
+
   private offeredGuestUid: string | null = null;
   private appliedAnswerSdp: string | null = null;
   private appliedOfferSdp: string | null = null;
+  private remoteDescSet = false;
+  private pendingRemoteIce: RTCIceCandidateInit[] = [];
   private appliedRemoteIceCount = 0;
   private localIceQueue: string[] = [];
   private iceFlushTimer: number | null = null;
+
   private lastFirestoreSyncSentMs = 0;
   private lastWebRtcSentMs = 0;
   private lastProcessedHostSeq = -1;
   private lastProcessedGuestSeq = -1;
   private firestoreWriteInFlight = false;
+  private pendingForcedWrite = false;
+  private pendingShots: SyncShot[] = [];
 
   public subscribe(cb: (snap: CoopStateSnapshot) => void): () => void {
     this.roomListeners.add(cb);
@@ -235,8 +259,19 @@ export class CoopRoomManager {
     };
   }
 
+  public onShotsReceived(cb: (fromRole: 'host' | 'guest', shots: SyncShot[]) => void): () => void {
+    this.shotsListeners.add(cb);
+    return () => {
+      this.shotsListeners.delete(cb);
+    };
+  }
+
   public getSnapshot(): CoopStateSnapshot {
     return this.state;
+  }
+
+  public isWebRtcConfirmed(): boolean {
+    return this.webrtcPeerConfirmed;
   }
 
   private notify(): void {
@@ -250,18 +285,76 @@ export class CoopRoomManager {
     this.notify();
   }
 
+  private emitHostFrame(frame: HostSyncFrame): void {
+    if (typeof frame.seq === 'number' && frame.seq > this.lastProcessedHostSeq) {
+      this.lastProcessedHostSeq = frame.seq;
+      for (const cb of this.hostFrameListeners) {
+        cb(frame);
+      }
+    }
+  }
+
+  private emitGuestFrame(frame: GuestSyncFrame): void {
+    if (typeof frame.seq === 'number' && frame.seq > this.lastProcessedGuestSeq) {
+      this.lastProcessedGuestSeq = frame.seq;
+      for (const cb of this.guestFrameListeners) {
+        cb(frame);
+      }
+    }
+  }
+
+  private confirmWebRtcPeer(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (!this.webrtcPeerConfirmed && this.state.role !== 'none') {
+      this.webrtcPeerConfirmed = true;
+      this.state = { ...this.state, transport: 'webrtc' };
+      this.notify();
+      // Flush any buffered shots immediately over the newly confirmed reliable channel
+      this.flushReliableShots();
+    }
+  }
+
+  private handleWebRtcDisconnect(): void {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.webrtcPeerConfirmed) {
+      this.webrtcPeerConfirmed = false;
+      if (this.state.role !== 'none') {
+        this.state = { ...this.state, transport: 'firestore' };
+        this.notify();
+      }
+    }
+  }
+
   private teardownConnection(): void {
     if (this.iceFlushTimer !== null) {
       window.clearTimeout(this.iceFlushTimer);
       this.iceFlushTimer = null;
     }
-    if (this.dc) {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.dcFast) {
       try {
-        this.dc.close();
+        this.dcFast.close();
       } catch {
         // ignore close errors
       }
-      this.dc = null;
+      this.dcFast = null;
+    }
+    if (this.dcReliable) {
+      try {
+        this.dcReliable.close();
+      } catch {
+        // ignore close errors
+      }
+      this.dcReliable = null;
     }
     if (this.pc) {
       try {
@@ -271,18 +364,29 @@ export class CoopRoomManager {
       }
       this.pc = null;
     }
+    if (this.unsubSync) {
+      this.unsubSync();
+      this.unsubSync = null;
+    }
     if (this.unsubRoom) {
       this.unsubRoom();
       this.unsubRoom = null;
     }
+    this.webrtcPeerConfirmed = false;
     this.offeredGuestUid = null;
     this.appliedAnswerSdp = null;
     this.appliedOfferSdp = null;
+    this.remoteDescSet = false;
+    this.pendingRemoteIce = [];
     this.appliedRemoteIceCount = 0;
     this.localIceQueue = [];
     this.lastProcessedHostSeq = -1;
     this.lastProcessedGuestSeq = -1;
+    this.lastFirestoreSyncSentMs = 0;
+    this.lastWebRtcSentMs = 0;
     this.firestoreWriteInFlight = false;
+    this.pendingForcedWrite = false;
+    this.pendingShots = [];
   }
 
   public async createRoom(
@@ -433,9 +537,50 @@ export class CoopRoomManager {
     return true;
   }
 
+  private enqueueOrApplyRemoteIce(candidates: RTCIceCandidateInit[]): void {
+    for (const parsed of candidates) {
+      if (this.remoteDescSet && this.pc) {
+        void this.pc.addIceCandidate(parsed).catch(() => {});
+      } else {
+        this.pendingRemoteIce.push(parsed);
+      }
+    }
+  }
+
+  private async flushPendingRemoteIce(pc: RTCPeerConnection): Promise<void> {
+    if (this.pc !== pc) return;
+    const queued = this.pendingRemoteIce.splice(0);
+    for (const cand of queued) {
+      if (this.pc !== pc) return;
+      await pc.addIceCandidate(cand).catch(() => {});
+    }
+  }
+
   private subscribeToRoom(roomCode: string, role: CoopRole): void {
     const roomPath = `coopRooms/${roomCode}`;
     const roomRef = doc(db, 'coopRooms', roomCode);
+
+    // Subscribe to dedicated partner sync sub-document for contention-free real-time Firestore relay
+    const partnerChannel = role === 'host' ? 'guest' : 'host';
+    const partnerSyncRef = doc(db, 'coopRooms', roomCode, 'sync', partnerChannel);
+    this.unsubSync = onSnapshot(
+      partnerSyncRef,
+      snap => {
+        if (!snap.exists()) return;
+        const data = snap.data() as { frame?: HostSyncFrame | GuestSyncFrame } | undefined;
+        if (!data?.frame) return;
+        if (role === 'host') {
+          this.emitGuestFrame(data.frame as GuestSyncFrame);
+        } else if (role === 'guest') {
+          this.emitHostFrame(data.frame as HostSyncFrame);
+        }
+      },
+      err => {
+        if (this.state.roomCode === roomCode) {
+          console.warn('[CoopSync] Partner sync listener warning:', err.message);
+        }
+      }
+    );
 
     this.unsubRoom = onSnapshot(
       roomRef,
@@ -472,83 +617,149 @@ export class CoopRoomManager {
           }
           if (room.answer && room.answer.sdp !== this.appliedAnswerSdp && this.pc) {
             this.appliedAnswerSdp = room.answer.sdp;
-            void this.pc.setRemoteDescription({ type: 'answer', sdp: room.answer.sdp }).catch(() => {});
+            void this.applyHostRemoteAnswer(this.pc, room.answer);
           }
-          if (room.guestIce && room.guestIce.length > this.appliedRemoteIceCount && this.pc) {
+          if (room.guestIce && room.guestIce.length > this.appliedRemoteIceCount) {
             const fresh = room.guestIce.slice(this.appliedRemoteIceCount);
             this.appliedRemoteIceCount = room.guestIce.length;
+            const parsedList: RTCIceCandidateInit[] = [];
             fresh.forEach(c => {
               try {
-                const parsed = JSON.parse(c) as RTCIceCandidateInit;
-                void this.pc?.addIceCandidate(parsed).catch(() => {});
+                parsedList.push(JSON.parse(c) as RTCIceCandidateInit);
               } catch {
                 // ignore malformed ice
               }
             });
+            this.enqueueOrApplyRemoteIce(parsedList);
           }
-          if (room.guestSync && room.guestSync.seq > this.lastProcessedGuestSeq) {
-            this.lastProcessedGuestSeq = room.guestSync.seq;
-            for (const cb of this.guestFrameListeners) {
-              cb(room.guestSync);
-            }
+          if (room.guestSync) {
+            this.emitGuestFrame(room.guestSync);
           }
         } else if (role === 'guest') {
           if (room.offer && room.offer.sdp !== this.appliedOfferSdp) {
             this.appliedOfferSdp = room.offer.sdp;
             void this.acceptGuestWebRtcOffer(roomCode, room.offer);
           }
-          if (room.hostIce && room.hostIce.length > this.appliedRemoteIceCount && this.pc) {
+          if (room.hostIce && room.hostIce.length > this.appliedRemoteIceCount) {
             const fresh = room.hostIce.slice(this.appliedRemoteIceCount);
             this.appliedRemoteIceCount = room.hostIce.length;
+            const parsedList: RTCIceCandidateInit[] = [];
             fresh.forEach(c => {
               try {
-                const parsed = JSON.parse(c) as RTCIceCandidateInit;
-                void this.pc?.addIceCandidate(parsed).catch(() => {});
+                parsedList.push(JSON.parse(c) as RTCIceCandidateInit);
               } catch {
                 // ignore malformed ice
               }
             });
+            this.enqueueOrApplyRemoteIce(parsedList);
           }
-          if (room.hostSync && room.hostSync.seq > this.lastProcessedHostSeq) {
-            this.lastProcessedHostSeq = room.hostSync.seq;
-            for (const cb of this.hostFrameListeners) {
-              cb(room.hostSync);
-            }
+          if (room.hostSync) {
+            this.emitHostFrame(room.hostSync);
           }
         }
       },
       err => {
-        handleFirestoreError(err, OperationType.GET, roomPath);
+        if (this.state.roomCode === roomCode) {
+          handleFirestoreError(err, OperationType.GET, roomPath);
+        }
       }
     );
   }
 
-  private setupDataChannel(dc: RTCDataChannel): void {
-    this.dc = dc;
+  private startWebRtcPingHandshake(): void {
+    const sendPing = (): void => {
+      if (this.webrtcPeerConfirmed || this.state.role === 'none') {
+        if (this.pingTimer !== null) {
+          window.clearInterval(this.pingTimer);
+          this.pingTimer = null;
+        }
+        return;
+      }
+      const pkt = JSON.stringify({ kind: 'ping', t: Date.now() } satisfies WebRtcWirePacket);
+      try {
+        if (this.dcReliable?.readyState === 'open') this.dcReliable.send(pkt);
+        else if (this.dcFast?.readyState === 'open') this.dcFast.send(pkt);
+      } catch {
+        // ignore ping errors while negotiating
+      }
+    };
+
+    sendPing();
+    if (this.pingTimer === null) {
+      this.pingTimer = window.setInterval(sendPing, 350);
+    }
+  }
+
+  private bindDataChannel(dc: RTCDataChannel, kind: 'fast' | 'reliable'): void {
+    if (kind === 'reliable') {
+      this.dcReliable = dc;
+    } else {
+      this.dcFast = dc;
+    }
+
     dc.onopen = () => {
-      this.state = { ...this.state, transport: 'webrtc' };
-      this.notify();
+      this.startWebRtcPingHandshake();
     };
     dc.onclose = () => {
-      if (this.state.role !== 'none') {
-        this.state = { ...this.state, transport: 'firestore' };
-        this.notify();
+      const bothClosed =
+        (!this.dcFast || this.dcFast.readyState !== 'open') &&
+        (!this.dcReliable || this.dcReliable.readyState !== 'open');
+      if (bothClosed) {
+        this.handleWebRtcDisconnect();
+      }
+    };
+    dc.onerror = () => {
+      if (this.dcFast?.readyState !== 'open' && this.dcReliable?.readyState !== 'open') {
+        this.handleWebRtcDisconnect();
       }
     };
     dc.onmessage = ev => {
       try {
-        const msg = JSON.parse(String(ev.data)) as
-          | { kind: 'host'; data: HostSyncFrame }
-          | { kind: 'guest'; data: GuestSyncFrame };
-        if (msg.kind === 'host' && msg.data.seq > this.lastProcessedHostSeq) {
-          this.lastProcessedHostSeq = msg.data.seq;
-          for (const cb of this.hostFrameListeners) cb(msg.data);
-        } else if (msg.kind === 'guest' && msg.data.seq > this.lastProcessedGuestSeq) {
-          this.lastProcessedGuestSeq = msg.data.seq;
-          for (const cb of this.guestFrameListeners) cb(msg.data);
+        const msg = JSON.parse(String(ev.data)) as WebRtcWirePacket;
+        this.confirmWebRtcPeer();
+
+        if (msg.kind === 'ping') {
+          const pong = JSON.stringify({ kind: 'pong', t: msg.t } satisfies WebRtcWirePacket);
+          try {
+            if (dc.readyState === 'open') dc.send(pong);
+          } catch {
+            // ignore pong send error
+          }
+          return;
+        }
+        if (msg.kind === 'pong') {
+          return;
+        }
+        if (msg.kind === 'shots' && Array.isArray(msg.shots) && msg.shots.length > 0) {
+          for (const cb of this.shotsListeners) {
+            cb(msg.from, msg.shots);
+          }
+          return;
+        }
+        if (msg.kind === 'host') {
+          this.emitHostFrame(msg.data);
+        } else if (msg.kind === 'guest') {
+          this.emitGuestFrame(msg.data);
         }
       } catch {
         // ignore malformed packet
+      }
+    };
+  }
+
+  private monitorPeerConnection(pc: RTCPeerConnection): void {
+    pc.onconnectionstatechange = () => {
+      if (this.pc !== pc) return;
+      const st = pc.connectionState;
+      if (st === 'disconnected' || st === 'failed' || st === 'closed') {
+        this.handleWebRtcDisconnect();
+      }
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (this.pc !== pc) return;
+      const st = pc.iceConnectionState;
+      if (st === 'disconnected' || st === 'failed' || st === 'closed') {
+        this.handleWebRtcDisconnect();
       }
     };
   }
@@ -566,7 +777,7 @@ export class CoopRoomManager {
         [field]: batch,
         updatedAt: serverTimestamp()
       }).catch(() => {});
-    }, 350);
+    }, 120);
   }
 
   private async startHostWebRtcOffer(roomCode: string): Promise<void> {
@@ -574,8 +785,15 @@ export class CoopRoomManager {
     try {
       const pc = new RTCPeerConnection(ICE_SERVERS);
       this.pc = pc;
-      const dc = pc.createDataChannel('arena', { ordered: false, maxRetransmits: 0 });
-      this.setupDataChannel(dc);
+      this.remoteDescSet = false;
+      this.pendingRemoteIce = [];
+      this.monitorPeerConnection(pc);
+
+      const dcFast = pc.createDataChannel('arena-fast', { ordered: false, maxRetransmits: 0 });
+      this.bindDataChannel(dcFast, 'fast');
+
+      const dcReliable = pc.createDataChannel('arena-reliable', { ordered: true });
+      this.bindDataChannel(dcReliable, 'reliable');
 
       pc.onicecandidate = e => {
         if (e.candidate) {
@@ -585,7 +803,7 @@ export class CoopRoomManager {
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      if (offer.sdp && offer.sdp.length <= 12000 && this.state.roomCode === roomCode) {
+      if (offer.sdp && offer.sdp.length <= 12000 && this.state.roomCode === roomCode && this.pc === pc) {
         const roomRef = doc(db, 'coopRooms', roomCode);
         await updateDoc(roomRef, {
           offer: { type: 'offer', sdp: offer.sdp },
@@ -593,7 +811,22 @@ export class CoopRoomManager {
         });
       }
     } catch {
-      // Fall back transparently to Firestore state sync
+      // Fall back transparently to split Firestore sync
+    }
+  }
+
+  private async applyHostRemoteAnswer(
+    pc: RTCPeerConnection,
+    answer: { type: 'answer'; sdp: string }
+  ): Promise<void> {
+    try {
+      if (this.pc !== pc) return;
+      await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+      if (this.pc !== pc) return;
+      this.remoteDescSet = true;
+      await this.flushPendingRemoteIce(pc);
+    } catch {
+      // Fall back transparently to split Firestore sync
     }
   }
 
@@ -605,8 +838,15 @@ export class CoopRoomManager {
     try {
       const pc = new RTCPeerConnection(ICE_SERVERS);
       this.pc = pc;
+      this.remoteDescSet = false;
+      this.monitorPeerConnection(pc);
+
       pc.ondatachannel = ev => {
-        this.setupDataChannel(ev.channel);
+        if (ev.channel.label === 'arena-reliable') {
+          this.bindDataChannel(ev.channel, 'reliable');
+        } else {
+          this.bindDataChannel(ev.channel, 'fast');
+        }
       };
       pc.onicecandidate = e => {
         if (e.candidate) {
@@ -615,9 +855,13 @@ export class CoopRoomManager {
       };
 
       await pc.setRemoteDescription(offer);
+      if (this.pc !== pc) return;
+      this.remoteDescSet = true;
+      await this.flushPendingRemoteIce(pc);
+
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      if (answer.sdp && answer.sdp.length <= 12000 && this.state.roomCode === roomCode) {
+      if (answer.sdp && answer.sdp.length <= 12000 && this.state.roomCode === roomCode && this.pc === pc) {
         const roomRef = doc(db, 'coopRooms', roomCode);
         await updateDoc(roomRef, {
           answer: { type: 'answer', sdp: answer.sdp },
@@ -625,7 +869,7 @@ export class CoopRoomManager {
         });
       }
     } catch {
-      // Fall back transparently to Firestore state sync
+      // Fall back transparently to split Firestore sync
     }
   }
 
@@ -677,60 +921,188 @@ export class CoopRoomManager {
     }
   }
 
-  public sendHostFrame(frame: HostSyncFrame, forceFirestore = false): void {
+  public queueLocalShot(shot: SyncShot): void {
+    if (this.state.role === 'none' || !this.state.roomCode) return;
+    if (this.pendingShots.length >= 45) {
+      this.pendingShots.shift();
+    }
+    this.pendingShots.push(shot);
+  }
+
+  public flushReliableShots(): void {
+    if (
+      (this.state.role !== 'host' && this.state.role !== 'guest') ||
+      !this.state.roomCode ||
+      this.pendingShots.length === 0
+    ) {
+      return;
+    }
+    if (!this.webrtcPeerConfirmed || this.dcReliable?.readyState !== 'open') {
+      return;
+    }
+    const batch = this.pendingShots.splice(0, 45);
+    try {
+      this.dcReliable.send(
+        JSON.stringify({
+          kind: 'shots',
+          from: this.state.role,
+          shots: batch
+        } satisfies WebRtcWirePacket)
+      );
+    } catch {
+      // Restore shots so Firestore relay delivers them reliably on next flush
+      this.pendingShots = [...batch, ...this.pendingShots].slice(-45);
+      this.handleWebRtcDisconnect();
+    }
+  }
+
+  public sendHostFrame(
+    buildFrame: (shots: SyncShot[]) => HostSyncFrame,
+    forceFirestore = false
+  ): void {
     if (this.state.role !== 'host' || !this.state.roomCode) return;
+    const roomCode = this.state.roomCode;
     const now = performance.now();
-    const dcOpen = this.dc?.readyState === 'open';
-    if (dcOpen && now - this.lastWebRtcSentMs >= 42) {
+
+    // If WebRTC is confirmed bi-directionally, flush shots instantly over reliable channel
+    const webrtcReady = this.webrtcPeerConfirmed && this.dcFast?.readyState === 'open';
+    if (this.webrtcPeerConfirmed && this.dcReliable?.readyState === 'open') {
+      this.flushReliableShots();
+    }
+
+    if (webrtcReady && now - this.lastWebRtcSentMs >= 25) {
       this.lastWebRtcSentMs = now;
+      const shotsForFast =
+        this.dcReliable?.readyState === 'open' ? [] : this.pendingShots.splice(0, 45);
+      const rtcFrame = buildFrame(shotsForFast);
       try {
-        this.dc?.send(JSON.stringify({ kind: 'host', data: frame }));
+        this.dcFast?.send(
+          JSON.stringify({ kind: 'host', data: rtcFrame } satisfies WebRtcWirePacket)
+        );
       } catch {
-        // fallback below
+        if (shotsForFast.length > 0) {
+          this.pendingShots = [...shotsForFast, ...this.pendingShots].slice(-45);
+        }
+        this.handleWebRtcDisconnect();
       }
     }
 
-    const fsMinInterval = dcOpen ? 1200 : 210;
-    if ((forceFirestore || now - this.lastFirestoreSyncSentMs >= fsMinInterval) && !this.firestoreWriteInFlight) {
+    // Firestore sub-document channel (/coopRooms/{roomCode}/sync/host): zero contention with guest writes
+    const hasShots = this.pendingShots.length > 0;
+    const fsMinInterval = this.webrtcPeerConfirmed ? 1500 : hasShots ? 85 : 105;
+
+    if (forceFirestore && this.firestoreWriteInFlight) {
+      this.pendingForcedWrite = true;
+    }
+
+    if (
+      (forceFirestore || this.pendingForcedWrite || now - this.lastFirestoreSyncSentMs >= fsMinInterval) &&
+      !this.firestoreWriteInFlight
+    ) {
       this.lastFirestoreSyncSentMs = now;
+      this.pendingForcedWrite = false;
       this.firestoreWriteInFlight = true;
-      const roomRef = doc(db, 'coopRooms', this.state.roomCode);
-      void updateDoc(roomRef, {
-        hostSync: frame,
+
+      // Only drain pendingShots into Firestore when reliable WebRTC is NOT delivering them
+      const shotsForFs =
+        this.webrtcPeerConfirmed && this.dcReliable?.readyState === 'open'
+          ? []
+          : this.pendingShots.splice(0, 45);
+      const fsFrame = buildFrame(shotsForFs);
+      const syncRef = doc(db, 'coopRooms', roomCode, 'sync', 'host');
+
+      void setDoc(syncRef, {
+        frame: fsFrame,
         updatedAt: serverTimestamp()
       })
-        .catch(() => {})
+        .catch(err => {
+          if (shotsForFs.length > 0) {
+            this.pendingShots = [...shotsForFs, ...this.pendingShots].slice(-45);
+          }
+          if (this.state.roomCode === roomCode) {
+            console.warn('[CoopSync] Host sync write warning:', err?.message || err);
+          }
+        })
         .finally(() => {
           this.firestoreWriteInFlight = false;
+          if (this.pendingForcedWrite && this.state.roomCode === roomCode) {
+            this.sendHostFrame(buildFrame, true);
+          }
         });
     }
   }
 
-  public sendGuestFrame(frame: GuestSyncFrame, forceFirestore = false): void {
+  public sendGuestFrame(
+    buildFrame: (shots: SyncShot[]) => GuestSyncFrame,
+    forceFirestore = false
+  ): void {
     if (this.state.role !== 'guest' || !this.state.roomCode) return;
+    const roomCode = this.state.roomCode;
     const now = performance.now();
-    const dcOpen = this.dc?.readyState === 'open';
-    if (dcOpen && now - this.lastWebRtcSentMs >= 42) {
+
+    // If WebRTC is confirmed bi-directionally, flush shots instantly over reliable channel
+    const webrtcReady = this.webrtcPeerConfirmed && this.dcFast?.readyState === 'open';
+    if (this.webrtcPeerConfirmed && this.dcReliable?.readyState === 'open') {
+      this.flushReliableShots();
+    }
+
+    if (webrtcReady && now - this.lastWebRtcSentMs >= 25) {
       this.lastWebRtcSentMs = now;
+      const shotsForFast =
+        this.dcReliable?.readyState === 'open' ? [] : this.pendingShots.splice(0, 45);
+      const rtcFrame = buildFrame(shotsForFast);
       try {
-        this.dc?.send(JSON.stringify({ kind: 'guest', data: frame }));
+        this.dcFast?.send(
+          JSON.stringify({ kind: 'guest', data: rtcFrame } satisfies WebRtcWirePacket)
+        );
       } catch {
-        // fallback below
+        if (shotsForFast.length > 0) {
+          this.pendingShots = [...shotsForFast, ...this.pendingShots].slice(-45);
+        }
+        this.handleWebRtcDisconnect();
       }
     }
 
-    const fsMinInterval = dcOpen ? 1200 : 210;
-    if ((forceFirestore || now - this.lastFirestoreSyncSentMs >= fsMinInterval) && !this.firestoreWriteInFlight) {
+    // Firestore sub-document channel (/coopRooms/{roomCode}/sync/guest): fast & contention-free!
+    const hasShots = this.pendingShots.length > 0;
+    const fsMinInterval = this.webrtcPeerConfirmed ? 1500 : hasShots ? 55 : 75;
+
+    if (forceFirestore && this.firestoreWriteInFlight) {
+      this.pendingForcedWrite = true;
+    }
+
+    if (
+      (forceFirestore || this.pendingForcedWrite || now - this.lastFirestoreSyncSentMs >= fsMinInterval) &&
+      !this.firestoreWriteInFlight
+    ) {
       this.lastFirestoreSyncSentMs = now;
+      this.pendingForcedWrite = false;
       this.firestoreWriteInFlight = true;
-      const roomRef = doc(db, 'coopRooms', this.state.roomCode);
-      void updateDoc(roomRef, {
-        guestSync: frame,
+
+      const shotsForFs =
+        this.webrtcPeerConfirmed && this.dcReliable?.readyState === 'open'
+          ? []
+          : this.pendingShots.splice(0, 45);
+      const fsFrame = buildFrame(shotsForFs);
+      const syncRef = doc(db, 'coopRooms', roomCode, 'sync', 'guest');
+
+      void setDoc(syncRef, {
+        frame: fsFrame,
         updatedAt: serverTimestamp()
       })
-        .catch(() => {})
+        .catch(err => {
+          if (shotsForFs.length > 0) {
+            this.pendingShots = [...shotsForFs, ...this.pendingShots].slice(-45);
+          }
+          if (this.state.roomCode === roomCode) {
+            console.warn('[CoopSync] Guest sync write warning:', err?.message || err);
+          }
+        })
         .finally(() => {
           this.firestoreWriteInFlight = false;
+          if (this.pendingForcedWrite && this.state.roomCode === roomCode) {
+            this.sendGuestFrame(buildFrame, true);
+          }
         });
     }
   }
@@ -770,6 +1142,9 @@ export class CoopRoomManager {
     try {
       if (prevRole === 'host') {
         if (prevStatus === 'waiting') {
+          const syncHostRef = doc(db, 'coopRooms', prevCode, 'sync', 'host');
+          const syncGuestRef = doc(db, 'coopRooms', prevCode, 'sync', 'guest');
+          await Promise.allSettled([deleteDoc(syncHostRef), deleteDoc(syncGuestRef)]);
           await deleteDoc(roomRef);
         } else {
           await updateDoc(roomRef, {

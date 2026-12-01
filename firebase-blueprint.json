@@ -339,6 +339,23 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CoopSyncChannel": {
+      "title": "CoopSyncChannel",
+      "description": "Dedicated per-role real-time sync channel document under /coopRooms/{roomCode}/sync/{channelId} ('host' or 'guest') preventing single-document write contention.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "object",
+          "description": "Native-map HostSyncFrame or GuestSyncFrame payload for the co-op session."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest sync frame."
+        }
+      },
+      "required": ["frame", "updatedAt"]
     }
   },
   "firestore": {
@@ -357,6 +374,10 @@
     "/coopRooms/{roomCode}": {
       "schema": { "$ref": "#/entities/CoopRoom" },
       "description": "2-Player Co-op Arena rooms keyed by 6-char room code."
+    },
+    "/coopRooms/{roomCode}/sync/{channelId}": {
+      "schema": { "$ref": "#/entities/CoopSyncChannel" },
+      "description": "Split host and guest sync sub-documents ('host' written by hostUid, 'guest' written by guestUid) for contention-free real-time state updates."
     }
   }
 }

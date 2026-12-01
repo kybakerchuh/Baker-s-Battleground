@@ -235,6 +235,9 @@ service cloud.firestore {
         && m.wave is int && m.wave >= 1 && m.wave <= 10
         && m.timer is number && m.timer >= 0
         && m.x is number && m.y is number
+        && (!('vx' in m) || m.vx is number)
+        && (!('vy' in m) || m.vy is number)
+        && (!('ang' in m) || m.ang is number)
         && m.hp is number && m.maxHp is number && m.maxHp >= 1
         && (!('heroId' in m) || (m.heroId is string && m.heroId.size() <= 40))
         && (!('wId' in m) || (m.wId is string && m.wId.size() <= 40))
@@ -256,10 +259,23 @@ service cloud.firestore {
         ])
         && m.seq is int && m.seq >= 0
         && m.x is number && m.y is number
+        && (!('vx' in m) || m.vx is number)
+        && (!('vy' in m) || m.vy is number)
+        && (!('ang' in m) || m.ang is number)
         && m.hp is number && m.maxHp is number && m.maxHp >= 1
         && (!('heroId' in m) || (m.heroId is string && m.heroId.size() <= 40))
         && (!('wId' in m) || (m.wId is string && m.wId.size() <= 40))
         && (!('shots' in m) || (m.shots is list && m.shots.size() <= 45 && (m.shots.size() == 0 || m.shots[0] is map)));
+    }
+
+    function isValidCoopSyncDoc(data, channelId) {
+      return data.keys().hasAll(['frame', 'updatedAt'])
+        && data.keys().hasOnly(['frame', 'updatedAt'])
+        && data.updatedAt is timestamp
+        && (
+          (channelId == 'host' && isValidHostSyncMap(data.frame))
+          || (channelId == 'guest' && isValidGuestSyncMap(data.frame))
+        );
     }
 
     function isValidCoopRoom(data, roomCode) {
@@ -451,7 +467,7 @@ service cloud.firestore {
             ])
           )
           ||
-          // Action 2: Host updates lobby settings, WebRTC offer/ICE, game status, or authoritative host state
+          // Action 2: Host updates lobby settings, WebRTC offer/ICE, game status, or legacy host sync
           (
             existing().hostUid == request.auth.uid
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -459,7 +475,7 @@ service cloud.firestore {
             ])
           )
           ||
-          // Action 3: Joined guest updates hero, WebRTC answer/ICE, status end, or guest combat sync
+          // Action 3: Joined guest updates hero, WebRTC answer/ICE, status end, or legacy guest sync
           (
             'guestUid' in existing()
             && existing().guestUid == request.auth.uid
@@ -484,6 +500,56 @@ service cloud.firestore {
       allow delete: if isVerified()
         && isValidRoomCode(roomCode)
         && existing().hostUid == request.auth.uid;
+
+      // Dedicated per-role real-time sync sub-documents ('host' written by hostUid, 'guest' written by guestUid)
+      match /sync/{channelId} {
+        allow get: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && channelId in ['host', 'guest']
+          && exists(/databases/$(database)/documents/coopRooms/$(roomCode))
+          && (
+            get(/databases/$(database)/documents/coopRooms/$(roomCode)).data.hostUid == request.auth.uid
+            || (
+              'guestUid' in get(/databases/$(database)/documents/coopRooms/$(roomCode)).data
+              && get(/databases/$(database)/documents/coopRooms/$(roomCode)).data.guestUid == request.auth.uid
+            )
+          );
+        allow list: if false;
+        allow create: if isVerified()
+          && isValidRoomCode(roomCode)
+          && channelId in ['host', 'guest']
+          && isValidCoopSyncDoc(incoming(), channelId)
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/coopRooms/$(roomCode))
+          && (
+            (channelId == 'host' && get(/databases/$(database)/documents/coopRooms/$(roomCode)).data.hostUid == request.auth.uid)
+            || (
+              channelId == 'guest'
+              && 'guestUid' in get(/databases/$(database)/documents/coopRooms/$(roomCode)).data
+              && get(/databases/$(database)/documents/coopRooms/$(roomCode)).data.guestUid == request.auth.uid
+            )
+          );
+        allow update: if isVerified()
+          && isValidRoomCode(roomCode)
+          && channelId in ['host', 'guest']
+          && isValidCoopSyncDoc(incoming(), channelId)
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['frame', 'updatedAt'])
+          && exists(/databases/$(database)/documents/coopRooms/$(roomCode))
+          && (
+            (channelId == 'host' && get(/databases/$(database)/documents/coopRooms/$(roomCode)).data.hostUid == request.auth.uid)
+            || (
+              channelId == 'guest'
+              && 'guestUid' in get(/databases/$(database)/documents/coopRooms/$(roomCode)).data
+              && get(/databases/$(database)/documents/coopRooms/$(roomCode)).data.guestUid == request.auth.uid
+            )
+          );
+        allow delete: if isVerified()
+          && isValidRoomCode(roomCode)
+          && channelId in ['host', 'guest']
+          && exists(/databases/$(database)/documents/coopRooms/$(roomCode))
+          && get(/databases/$(database)/documents/coopRooms/$(roomCode)).data.hostUid == request.auth.uid;
+      }
     }
   }
 }
